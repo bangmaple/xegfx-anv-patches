@@ -1,0 +1,318 @@
+diff -ruN --exclude=build --exclude=*.o --exclude=*.dylib --exclude=.DS_Store a/xf86drm.c b/xf86drm.c
+--- a/xf86drm.c	2026-11-26 19:00:09
++++ b/xf86drm.c	2026-12-02 11:18:00
+@@ -4883,6 +4883,41 @@
+  * \note Unlike drmGetDevice it does not retrieve the pci device revision field
+  * unless the DRM_DEVICE_GET_PCI_REVISION \p flag is set.
+  */
++#ifdef __APPLE__
++static int drmXeGfxBuildVirtualDevice(const struct drm_pciinfo *pinfo,
++                                      bool fetch_deviceinfo,
++                                      drmDevicePtr *device)
++{
++    drmDevicePtr dev;
++    char *addr;
++
++    dev = drmDeviceAlloc(DRM_NODE_RENDER, "/dev/dri/renderD128",
++                         sizeof(drmPciBusInfo), sizeof(drmPciDeviceInfo), &addr);
++    if (!dev)
++        return -ENOMEM;
++
++    dev->bustype = DRM_BUS_PCI;
++    dev->businfo.pci = (drmPciBusInfoPtr)addr;
++    dev->businfo.pci->domain = pinfo->domain;
++    dev->businfo.pci->bus = pinfo->bus;
++    dev->businfo.pci->dev = pinfo->dev;
++    dev->businfo.pci->func = pinfo->func;
++
++    if (fetch_deviceinfo) {
++        addr += sizeof(drmPciBusInfo);
++        dev->deviceinfo.pci = (drmPciDeviceInfoPtr)addr;
++        dev->deviceinfo.pci->vendor_id = pinfo->vendor_id;
++        dev->deviceinfo.pci->device_id = pinfo->device_id;
++        dev->deviceinfo.pci->subvendor_id = pinfo->subvendor_id;
++        dev->deviceinfo.pci->subdevice_id = pinfo->subdevice_id;
++        dev->deviceinfo.pci->revision_id = pinfo->revision_id;
++    }
++
++    *device = dev;
++    return 0;
++}
++#endif
++
+ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+     struct stat sbuf;
+@@ -4890,6 +4925,18 @@
+     if (fd == -1)
+         return -EINVAL;
+ 
++#ifdef __APPLE__
++    if (drmXeGfxVirtualMinor(fd) >= 0) {
++        struct drm_pciinfo pinfo;
++        if (drm_device_validate_flags(flags))
++            return -EINVAL;
++        memclear(pinfo);
++        if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo) != 0)
++            return -errno;
++        return drmXeGfxBuildVirtualDevice(&pinfo, true, device);
++    }
++#endif
++
+     if (fstat(fd, &sbuf))
+         return -errno;
+ 
+@@ -4942,8 +4989,23 @@
+         return -EINVAL;
+ 
+     sysdir = opendir(DRM_DIR_NAME);
+-    if (!sysdir)
++    if (!sysdir) {
++#ifdef __APPLE__
++        if (errno == EPERM || errno == EACCES) {
++            struct drm_pciinfo pinfo;
++            memclear(pinfo);
++            if (drmXeGfxProbeRenderPciInfo(&pinfo, DRM_IOCTL_GET_PCIINFO) == 0) {
++                if (devices == NULL)
++                    return 1;
++                if (max_devices <= 0)
++                    return 0;
++                ret = drmXeGfxBuildVirtualDevice(&pinfo, true, &devices[0]);
++                return ret ? ret : 1;
++            }
++        }
++#endif
+         return -errno;
++    }
+ 
+     i = 0;
+     while ((dent = readdir(sysdir))) {
+diff -ruN --exclude=build --exclude=*.o --exclude=*.dylib --exclude=.DS_Store a/xf86drm_xegfx.c b/xf86drm_xegfx.c
+--- a/xf86drm_xegfx.c	2026-11-26 19:00:09
++++ b/xf86drm_xegfx.c	2026-12-02 12:45:24
+@@ -87,13 +87,110 @@
+     }
+ }
+ 
++struct xg_vfd {
++    int fd;
++    dev_t dev;
++    ino_t ino;
++    int minor;
++};
++static struct xg_vfd *xg_vfd_tab;
++static int xg_vfd_n, xg_vfd_cap;
++static _Atomic int xg_vfd_active;
++static pthread_mutex_t xg_vfd_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static int xg_sandbox_xgdr_enabled(void)
++{
++    const char *env = getenv("XEMTL_SANDBOX_XGDR");
++    if (env != NULL)
++        return env[0] == '1';
++    return access("/Library/GPUBundles/xemtl/enable-sandbox-xgdr", F_OK) == 0;
++}
++
++static int xg_vfd_alive(const struct xg_vfd *v)
++{
++    struct stat st;
++    return fstat(v->fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_dev == v->dev && st.st_ino == v->ino;
++}
++
++static int xg_remote_open_minor(void)
++{
++    uint64_t out[2] = { EIO, ~0ULL };
++    uint32_t n = 2;
++    kern_return_t kr;
++
++    if (!xg_sandbox_xgdr_enabled()) {
++        errno = EPERM;
++        return -1;
++    }
++    pthread_once(&xg_conn_once, conn_open);
++    if (!xg_conn) {
++        errno = EPERM;
++        return -1;
++    }
++    kr = IOConnectCallScalarMethod(xg_conn, 20, NULL, 0, out, &n);
++    if (kr != KERN_SUCCESS) {
++        errno = EIO;
++        return -1;
++    }
++    if (out[0] != 0 || out[1] == ~0ULL) {
++        errno = (int)(out[0] ? out[0] : EIO);
++        return -1;
++    }
++    return (int)out[1];
++}
++
++static void xg_remote_close_minor(int minor)
++{
++    uint64_t in = (uint64_t)(unsigned int)minor, out = 0;
++    uint32_t n = 1;
++
++    if (minor < 0 || !xg_conn)
++        return;
++    (void)IOConnectCallScalarMethod(xg_conn, 21, &in, 1, &out, &n);
++}
++
++int drmXeGfxVirtualMinor(int fd)
++{
++    struct stat st;
++    int i, minor = -1, stale_minor = -1;
++
++    if (fd < 0 || atomic_load_explicit(&xg_vfd_active, memory_order_relaxed) == 0)
++        return -1;
++    if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode))
++        return -1;
++    pthread_mutex_lock(&xg_vfd_lock);
++    for (i = 0; i < xg_vfd_n; i++) {
++        if (xg_vfd_tab[i].fd == fd) {
++            if (xg_vfd_tab[i].dev == st.st_dev && xg_vfd_tab[i].ino == st.st_ino) {
++                minor = xg_vfd_tab[i].minor;
++            } else {
++                stale_minor = xg_vfd_tab[i].minor;
++                xg_vfd_tab[i] = xg_vfd_tab[--xg_vfd_n];
++                atomic_store_explicit(&xg_vfd_active, xg_vfd_n > 0 ? 1 : 0, memory_order_relaxed);
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_vfd_lock);
++    if (stale_minor >= 0)
++        xg_remote_close_minor(stale_minor);
++    return minor;
++}
++
+ static int remote_minor(int fd)
+ {
+     struct stat st;
+-    int fl = fcntl(fd, F_GETFL);
++    int fl;
+ 
+-    if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))
++    if (fd < 0 || fstat(fd, &st) != 0)
+         return -1;
++    if (S_ISFIFO(st.st_mode))
++        return drmXeGfxVirtualMinor(fd);
++    if (!S_ISCHR(st.st_mode))
++        return -1;
++    fl = fcntl(fd, F_GETFL);
++    if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY)
++        return -1;
+     if ((st.st_rdev & XG_FD_INST_FLAG) == 0)
+         return -1;
+     return (int)(st.st_rdev & 0xffffff);
+@@ -356,13 +453,83 @@
+     return ret;
+ }
+ 
+-/* open(2), falling back to read-only where a sandbox refuses write access (WindowServer) */
++int drmXeGfxProbeRenderPciInfo(void *pinfo_out, unsigned long ioctl_cmd)
++{
++    int minor = xg_remote_open_minor();
++    int r, saved;
++
++    if (minor < 0)
++        return -1;
++    r = remote_ioctl(minor, ioctl_cmd, pinfo_out);
++    saved = errno;
++    xg_remote_close_minor(minor);
++    errno = saved;
++    return r;
++}
++
++/* open(2), falling back to read-only (WindowServer) and then to an 'XGDR' virtual pipe fd (App Sandbox) */
+ drm_public int drmXeGfxOpen(const char *path, int flags)
+ {
+     int fd = open(path, flags);
+ 
+     if (fd < 0 && (errno == EPERM || errno == EACCES) && (flags & O_ACCMODE) == O_RDWR)
+         fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);
++    if (fd < 0 && (errno == EPERM || errno == EACCES) && path && strstr(path, "renderD") != NULL) {
++        int minor = xg_remote_open_minor();
++        int p[2], i;
++        struct stat st;
++
++        if (minor < 0)
++            return -1;
++        if (pipe(p) != 0) {
++            int saved = errno;
++            xg_remote_close_minor(minor);
++            errno = saved;
++            return -1;
++        }
++        close(p[1]);
++        fcntl(p[0], F_SETFD, FD_CLOEXEC);
++        if (fstat(p[0], &st) != 0) {
++            int saved = errno;
++            close(p[0]);
++            xg_remote_close_minor(minor);
++            errno = saved;
++            return -1;
++        }
++        {
++            int stale[64], nstale = 0, j;
++            pthread_mutex_lock(&xg_vfd_lock);
++            for (i = xg_vfd_n - 1; i >= 0; i--) {
++                if (xg_vfd_tab[i].fd == p[0] || !xg_vfd_alive(&xg_vfd_tab[i])) {
++                    if (nstale < 64)
++                        stale[nstale++] = xg_vfd_tab[i].minor;
++                    xg_vfd_tab[i] = xg_vfd_tab[--xg_vfd_n];
++                }
++            }
++            if (xg_vfd_n == xg_vfd_cap) {
++                int cap = xg_vfd_cap ? 2 * xg_vfd_cap : 16;
++                struct xg_vfd *t = realloc(xg_vfd_tab, cap * sizeof(*t));
++                if (!t) {
++                    atomic_store_explicit(&xg_vfd_active, xg_vfd_n > 0 ? 1 : 0, memory_order_relaxed);
++                    pthread_mutex_unlock(&xg_vfd_lock);
++                    for (j = 0; j < nstale; j++)
++                        xg_remote_close_minor(stale[j]);
++                    close(p[0]);
++                    xg_remote_close_minor(minor);
++                    errno = ENOMEM;
++                    return -1;
++                }
++                xg_vfd_tab = t;
++                xg_vfd_cap = cap;
++            }
++            xg_vfd_tab[xg_vfd_n++] = (struct xg_vfd){ .fd = p[0], .dev = st.st_dev, .ino = st.st_ino, .minor = minor };
++            atomic_store_explicit(&xg_vfd_active, 1, memory_order_relaxed);
++            pthread_mutex_unlock(&xg_vfd_lock);
++            for (j = 0; j < nstale; j++)
++                xg_remote_close_minor(stale[j]);
++        }
++        return p[0];
++    }
+     return fd;
+ }
+ 
+@@ -459,8 +626,15 @@
+ static int same_file(int a, int b)
+ {
+     struct stat sa, sb;
++    int ma, mb;
+ 
+-    return a == b || (fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);
++    if (a == b)
++        return 1;
++    ma = drmXeGfxVirtualMinor(a);
++    mb = drmXeGfxVirtualMinor(b);
++    if (ma >= 0 || mb >= 0)
++        return ma >= 0 && ma == mb;
++    return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev;
+ }
+ 
+ static int syncobj_new(int drm_fd, uint32_t *h)
+diff -ruN --exclude=build --exclude=*.o --exclude=*.dylib --exclude=.DS_Store a/xf86drm_xegfx.h b/xf86drm_xegfx.h
+--- a/xf86drm_xegfx.h	2026-11-26 19:00:09
++++ b/xf86drm_xegfx.h	2026-12-02 11:17:41
+@@ -11,5 +11,7 @@
+ /* ioctl(2), or the XeGfxAccel user client for a read-only node; open(2) with that read-only fallback */
+ int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg);
+ int drmXeGfxOpen(const char *path, int flags);
++int drmXeGfxVirtualMinor(int fd);
++int drmXeGfxProbeRenderPciInfo(void *pinfo_out, unsigned long ioctl_cmd);
+ #endif
+ #endif

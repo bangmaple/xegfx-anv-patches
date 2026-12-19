@@ -1,0 +1,95 @@
+File mesa-ref/.github/copilot-instructions.md is a unknown type while file b/.github/copilot-instructions.md is a unknown type
+Binary files mesa-ref/src/compiler/__pycache__/builtin_types.cpython-312.pyc and b/src/compiler/__pycache__/builtin_types.cpython-312.pyc differ
+Binary files mesa-ref/src/compiler/nir/__pycache__/nir_algebraic.cpython-312.pyc and b/src/compiler/nir/__pycache__/nir_algebraic.cpython-312.pyc differ
+Binary files mesa-ref/src/compiler/nir/__pycache__/nir_intrinsics.cpython-312.pyc and b/src/compiler/nir/__pycache__/nir_intrinsics.cpython-312.pyc differ
+Binary files mesa-ref/src/compiler/nir/__pycache__/nir_opcodes.cpython-312.pyc and b/src/compiler/nir/__pycache__/nir_opcodes.cpython-312.pyc differ
+Binary files mesa-ref/src/intel/compiler/gen/__pycache__/gen_opcodes.cpython-312.pyc and b/src/intel/compiler/gen/__pycache__/gen_opcodes.cpython-312.pyc differ
+Binary files mesa-ref/src/intel/compiler/jay/__pycache__/jay_opcodes.cpython-312.pyc and b/src/intel/compiler/jay/__pycache__/jay_opcodes.cpython-312.pyc differ
+Binary files mesa-ref/src/intel/dev/__pycache__/intel_device_info.cpython-312.pyc and b/src/intel/dev/__pycache__/intel_device_info.cpython-312.pyc differ
+Binary files mesa-ref/src/intel/genxml/__pycache__/intel_genxml.cpython-312.pyc and b/src/intel/genxml/__pycache__/intel_genxml.cpython-312.pyc differ
+Binary files mesa-ref/src/intel/genxml/__pycache__/util.cpython-312.pyc and b/src/intel/genxml/__pycache__/util.cpython-312.pyc differ
+diff -ruN -x build mesa-ref/src/intel/vulkan/anv_instance.c b/src/intel/vulkan/anv_instance.c
+--- a/src/intel/vulkan/anv_instance.c	2026-12-15 05:04:46
++++ b/src/intel/vulkan/anv_instance.c	2026-12-15 04:28:29
+@@ -29,8 +29,11 @@
+ {
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
+ #ifdef __APPLE__
+-   if (!debug_get_bool_option("ANV_NO_VIDEO", false))
++   if (!debug_get_bool_option("ANV_NO_VIDEO", false)) {
+       anv_debug |= ANV_DEBUG_VIDEO_DECODE;
++      if (!debug_get_bool_option("ANV_NO_VIDEO_ENCODE", false))
++         anv_debug |= ANV_DEBUG_VIDEO_ENCODE;
++   }
+ #endif
+ }
+ 
+diff -ruN -x build mesa-ref/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+--- a/src/intel/vulkan/anv_physical_device.c	2026-12-15 05:04:46
++++ b/src/intel/vulkan/anv_physical_device.c	2026-12-15 04:28:36
+@@ -362,14 +362,14 @@
+    const bool rt_enabled = ANV_SUPPORT_RT && device->info.has_ray_tracing;
+    const bool hw_video_encode_supported = device->info.verx10 <= 125;
+ 
+-   const bool video_encode_enabled = hw_video_encode_supported &&
+-                                     ANV_DEBUG(VIDEO_ENCODE);
+ #ifdef __APPLE__
+    const bool has_vcs = device->engine_info &&
+       intel_engines_count(device->engine_info, INTEL_ENGINE_CLASS_VIDEO) > 0;
+ #else
+    const bool has_vcs = true;
+ #endif
++   const bool video_encode_enabled = hw_video_encode_supported && has_vcs &&
++                                     ANV_DEBUG(VIDEO_ENCODE);
+    const bool video_decode_enabled = has_vcs && ANV_DEBUG(VIDEO_DECODE);
+ 
+    if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)
+diff -ruN -x build mesa-ref/src/intel/vulkan/genX_internal_kernels.c b/src/intel/vulkan/genX_internal_kernels.c
+--- a/src/intel/vulkan/genX_internal_kernels.c	2026-10-11 02:09:06
++++ b/src/intel/vulkan/genX_internal_kernels.c	2026-12-15 04:34:00
+@@ -8,6 +8,8 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_serialize.h"
+ 
++#if !ANV_INTERNAL_SHADERS_STUB
++
+ #if GFX_VERx10 == 90
+ # include "intel_gfx90_shaders_binding.h"
+ #elif GFX_VERx10 == 110
+@@ -25,9 +27,24 @@
+ #else
+ # error "Unsupported generation"
+ #endif
++#endif /* !ANV_INTERNAL_SHADERS_STUB */
+ 
+ #include "genxml/gen_macros.h"
+ 
++#if ANV_INTERNAL_SHADERS_STUB
++/* -Dintel-internal-shaders=stub (no mesa-clc): the NIR builders generated
++ * from src/intel/shaders are missing; anything that needs one aborts.
++ */
++#include "util/log.h"
++
++uint32_t
++genX(call_internal_shader)(nir_builder *b, enum anv_internal_kernel_name shader_name)
++{
++   mesa_loge("ANV was built without internal shaders (kernel %d)", (int)shader_name);
++   abort();
++}
++#else
++
+ static nir_def *
+ _load_param(nir_builder *b, unsigned bit_size, unsigned base, unsigned range)
+ {
+@@ -223,3 +240,4 @@
+       break;
+    }
+ }
++#endif /* ANV_INTERNAL_SHADERS_STUB */
+Binary files mesa-ref/src/util/__pycache__/drirc_gen.cpython-312.pyc and b/src/util/__pycache__/drirc_gen.cpython-312.pyc differ
+Binary files mesa-ref/src/util/format/__pycache__/u_format_pack.cpython-312.pyc and b/src/util/format/__pycache__/u_format_pack.cpython-312.pyc differ
+Binary files mesa-ref/src/util/format/__pycache__/u_format_parse.cpython-312.pyc and b/src/util/format/__pycache__/u_format_parse.cpython-312.pyc differ
+Binary files mesa-ref/src/util/perf/__pycache__/u_trace.cpython-312.pyc and b/src/util/perf/__pycache__/u_trace.cpython-312.pyc differ
+Binary files mesa-ref/src/vulkan/util/__pycache__/vk_entrypoints.cpython-312.pyc and b/src/vulkan/util/__pycache__/vk_entrypoints.cpython-312.pyc differ
+Binary files mesa-ref/src/vulkan/util/__pycache__/vk_extensions.cpython-312.pyc and b/src/vulkan/util/__pycache__/vk_extensions.cpython-312.pyc differ
+Binary files mesa-ref/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-312.pyc and b/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-312.pyc differ

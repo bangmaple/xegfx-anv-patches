@@ -1,0 +1,3 @@
+# XeMTL v3: apps (main bundle id prefix, one per line) that get /Library/GPUBundles/xemtl/libvulkan_intel_perf.dylib
+# instead of the stock ICD. XEMTL_ICD_LIB in the environment still wins. Read once per process at Vulkan init.
+com.google.Chrome

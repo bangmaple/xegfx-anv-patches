@@ -1,0 +1,60 @@
+# xegfx-anv-patches: Mesa ANV performance patches and XeMTL patch tools for XeGfx (HP ProBook 4 G1i)
+
+Userland half of the XeGfx setup on an HP ProBook 4 G1i (Arrow Lake-H, Intel Arc 140T). The kernel half is the
+`hp-probook-4-g1i` branch of <https://github.com/bangmaple/WTLNvidiaGfx>. The whole machine setup is in
+<https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH>.
+
+This is a patch repository, not a Mesa fork: the series applies to the pristine Mesa source archive of commit
+`bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel, https://gitlab.freedesktop.org/mesa/mesa), sha256 of the
+archive `3a2bd89144819db99417f0b9c72989c52b81ee32c87a87becda0ce0efb7673c6`.
+
+## Mesa ANV (`mesa/`)
+
+```
+sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa        # all patches (v3)
+sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa 18     # stop after 18 (v2)
+mesa/tools/build-mesa-perf.sh work/mesa work/build out/libvulkan_intel_perf.dylib /Library/GPUBundles/xemtl/libvulkan_intel_perf.dylib
+```
+
+The tree must be named `mesa` and the build dir must be its sibling: the build maps source paths with
+`-ffile-prefix-map`, and other names change assert strings and the hash. `build-mesa-perf.sh` expects a Python 3.12 +
+meson venv, the patched libdrm prefix and `native-target.ini` under `X=` (set `X=` or edit the default at the top of the script).
+
+| # | Patch | Origin | What it does |
+|---|---|---|---|
+| 01-02 | nvgfx-5a19a73-mesa-macos / -xegfx | NvGfx `5a19a73` `gpu/userland/patches` (watchthelight) | Mesa on macOS, ANV on the XeGfx kernel driver |
+| 03 | aw-0033 | ArrowWhatever (github.com/Mountainatic/ArrowWhatever) | XeMTL explicit residency, push of read-only SSBO data and constants |
+| 04-06 | tb-0025, tb-0027, tb-0031 | ThinkBook 14 G7 project (github.com/Fromnowon/ThinkBook-14-G7-IAH-Hackintosh) | ANV fixes for XeMTL clients |
+| 07 | arc-ws-diskcache | Arc 140T v1.0.0 package (github.com/change-48/HONOR-MagicBook-Art-14-2025-Hackintosh) | WindowServer shader disk cache path |
+| 08 | igmd-0004-stub | intel-gpu-macos-driver `235a2f6` (Yusuf İhsan Kılınç, MIT) | internal-shaders stub (partly; 14 carries the rest) |
+| 09-13 | upstream-* | Mesa upstream commits 1ec6fea5, b88f9501, 48776e71, 246eb5bb, 575c685f | HEVC BRC, H.264 intra row store, HEVC 10-bit encode fixes |
+| 14 | local-venc | ours | video encode auto-enable, internal-shaders stub at this base |
+| 15 | anv-dynbuf-push-only | ours | dynamic buffers with bindless access never take a binding-table slot; offset-only rebinds skip re-emitting the table. Draw-heavy WebGL 2.1-2.6x draws/s |
+| 16 | anv-batch-bo-no-slab | ours | batch-pool BOs are not slab entries, so freed batches are reused instead of gem_create+mmap every frame |
+| 17 | anv-big-bo-reuse | ours | the last release of a private BO >= 8 MB parks it for 1.5 s (max 32 BOs / 2 GiB) for an exact-size reuse |
+| 18 | anv-gpu-shader (v2) | ours | 64bpp storage-image detiling rule only with int64 atomics, compute BLORP clears for big linear images, Tile4 linear shadow for linear render targets |
+| 19 | anv-v3-hiz-clear-1 | ours | HiZ clear value 1.0 for all depth images (every XeMTL client clears depth to 1.0), so MSAA depth clears are fast |
+
+Builds of this tree used on the machine: v2 `cfe72216e0205565d379eb7593e0ccfbc73c65c07f6127e4707d7a01548eaeaa`,
+v3 (installed as `/Library/GPUBundles/xemtl/libvulkan_intel_perf.dylib`)
+`e0de21303ae03d7f57aace52606c781e5777331c12090b29f8a1b2ce2344b36f`.
+`make-tree.sh` was checked to give a tree identical to the one those builds came from.
+
+`libdrm/patches/` holds the libdrm series of the same prefix (libdrm `b97cbde`: NvGfx 5a19a73 macos/xegfx,
+ArrowWhatever 0032, ThinkBook 0014).
+
+## XeMTL patch tools (`xemtl/`)
+
+`patch_xemtl_v3.py` applies deterministic binary patches to an existing XeMTLDriver (base sha256 prefix `4acde32e`);
+the asm caves are in `*.s`. The driver binary itself is not in this repository. Three independent features:
+`--icd` (per-app Vulkan ICD from `/Library/GPUBundles/xemtl/icd-perf-apps`, `XEMTL_ICD_LIB` still wins),
+`--fmtlist` (VkImageFormatListCreateInfo for private textures in every process, so non-zero colour clears are fast),
+`--roots` (amortized IOSurface roots sweep: 1210 us -> 56 us per texture at 10000 live surfaces).
+`python3 -I xemtl/patch_xemtl_v3.py --icd --fmtlist --roots IN OUT && codesign -f -s - OUT`.
+`fltest.m` and `surfroots.m` are the test programs.
+
+## License
+
+Each patch is under the license of the files it changes (Mesa and libdrm: MIT, see the Mesa source). Third-party
+patches keep their authors' credit and license as listed above. The scripts and tools written for this repository
+are MIT (`LICENSE`).

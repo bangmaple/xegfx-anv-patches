@@ -1,0 +1,530 @@
+diff -ru pristine/mesa/src/intel/vulkan/anv_blorp.c dev/mesa/src/intel/vulkan/anv_blorp.c
+--- a/src/intel/vulkan/anv_blorp.c	2026-12-19 20:49:29
++++ b/src/intel/vulkan/anv_blorp.c	2026-12-19 20:49:27
+@@ -1585,6 +1585,31 @@
+    }
+ }
+ 
++/* Copy the render area between a linear image and its tiled shadow. Shadow ->
++ * linear uses the compute variant (data-port writes of whole lines, ~3x the
++ * 3D pipeline's linear write rate). Both images have no aux, so GENERAL.
++ */
++void
++anv_linear_shadow_copy(struct anv_cmd_buffer *cmd_buffer,
++                       const struct anv_image *src, const struct anv_image *dst,
++                       VkRect2D area, bool compute)
++{
++   struct blorp_batch batch;
++   anv_blorp_batch_init(cmd_buffer, &batch, &(struct anv_blorp_batch_params) {
++      .flags = compute ? BLORP_BATCH_USE_COMPUTE : 0 });
++   const VkImageCopy2 region = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
++      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++      .srcOffset = { area.offset.x, area.offset.y, 0 },
++      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++      .dstOffset = { area.offset.x, area.offset.y, 0 },
++      .extent = { area.extent.width, area.extent.height, 1 },
++   };
++   copy_image(cmd_buffer, &batch, src, VK_IMAGE_LAYOUT_GENERAL,
++              dst, VK_IMAGE_LAYOUT_GENERAL, &region);
++   anv_blorp_batch_finish(&batch);
++}
++
+ void anv_CmdClearColorImage(
+     VkCommandBuffer                             commandBuffer,
+     VkImage                                     _image,
+@@ -1597,9 +1622,24 @@
+    ANV_FROM_HANDLE(anv_image, image, _image);
+ 
+    anv_blorp_require_rcs(cmd_buffer, NULL, image) {
++      /* 3D-pipeline colour writes to a LINEAR surface reach only ~15 GB/s
++       * here (3840x1648 BGRA8: 1.8 ms), a compute clear writes whole lines at
++       * ~42 GB/s (0.6 ms). Linear targets are host-shared surfaces (IOSurfaces
++       * of Metal layers), cleared every frame by compositors. Use BLORP's
++       * compute variant for big ones; TRANSFER_WRITE barriers on the render
++       * queue already flush the data port (see the compute-variant blorp).
++       * Only for >= 4 Mpix: each compute clear costs a 3D <-> GPGPU pipeline
++       * switch with a full stall, and Chrome with zero-copy raster clears many
++       * tile surfaces (up to 3840x544) per frame; at 256x256 that made MotionMark
++       * Suits drop 3412 -> 216-2393. A 4K canvas clear still saves ~1.1 ms.
++       */
++      const bool lin_cs = image->vk.samples == 1 &&
++         image->planes[0].primary_surface.isl.tiling == ISL_TILING_LINEAR &&
++         (uint64_t)image->vk.extent.width * image->vk.extent.height >= 4000000 &&
++         (cmd_buffer->queue_family->queueFlags & VK_QUEUE_COMPUTE_BIT);
+       struct blorp_batch batch;
+       anv_blorp_batch_init(cmd_buffer, &batch,
+-                           &(struct anv_blorp_batch_params) {});
++                           &(struct anv_blorp_batch_params) { .flags = lin_cs ? BLORP_BATCH_USE_COMPUTE : 0 });
+ 
+       struct anv_format_plane src_format =
+          anv_get_format_aspect(cmd_buffer->device->physical, image->vk.format,
+@@ -2718,6 +2758,7 @@
+ 
+    cmd_buffer->state.last_cmd_type = ANV_CMD_TYPE_TRANSFER;
+ }
++
+ 
+ void
+ anv_image_clear_color(struct anv_cmd_buffer *cmd_buffer,
+diff -ru pristine/mesa/src/intel/vulkan/anv_formats.c dev/mesa/src/intel/vulkan/anv_formats.c
+--- a/src/intel/vulkan/anv_formats.c	2026-12-19 20:49:29
++++ b/src/intel/vulkan/anv_formats.c	2026-12-19 18:32:34
+@@ -2277,7 +2277,8 @@
+                                          pFormatInfo->format, NULL,
+                                          vk_create_flags, pFormatInfo->usage,
+                                          0, aspect,
+-                                         VK_IMAGE_COMPRESSION_DEFAULT_EXT);
++                                         VK_IMAGE_COMPRESSION_DEFAULT_EXT,
++                                         true);
+ 
+       const enum isl_surf_dim isl_surf_dim =
+          pFormatInfo->type == VK_IMAGE_TYPE_1D ? ISL_SURF_DIM_1D :
+diff -ru pristine/mesa/src/intel/vulkan/anv_genX.h dev/mesa/src/intel/vulkan/anv_genX.h
+--- a/src/intel/vulkan/anv_genX.h	2026-10-11 02:09:06
++++ b/src/intel/vulkan/anv_genX.h	2026-12-19 18:52:13
+@@ -235,6 +235,8 @@
+ 
+ void genX(cmd_buffer_flush_gfx)(struct anv_cmd_buffer *cmd_buffer);
+ 
++void genX(cmd_buffer_linear_shadow_sync)(struct anv_cmd_buffer *cmd_buffer, uint8_t mask);
++
+ void genX(cmd_buffer_flush_compute_state)(struct anv_cmd_buffer *cmd_buffer,
+                                           struct anv_indirect_execution_set *indirect_set);
+ 
+diff -ru pristine/mesa/src/intel/vulkan/anv_image.c dev/mesa/src/intel/vulkan/anv_image.c
+--- a/src/intel/vulkan/anv_image.c	2026-12-19 20:49:29
++++ b/src/intel/vulkan/anv_image.c	2026-12-19 20:49:27
+@@ -226,7 +226,8 @@
+                                 VkImageUsageFlags vk_usage,
+                                 isl_surf_usage_flags_t isl_extra_usage,
+                                 VkImageAspectFlagBits aspect,
+-                                VkImageCompressionFlagsEXT comp_flags)
++                                VkImageCompressionFlagsEXT comp_flags,
++                                bool image_int64_atomics)
+ {
+    isl_surf_usage_flags_t isl_usage = isl_extra_usage;
+    const struct intel_device_info *devinfo = &device->info;
+@@ -341,11 +342,15 @@
+    }
+ 
+    /* We only need software detiling for 64bit atomics and we need to disable
+-    * AUX for software detiling, but we don't support sparseImageInt64Atomics,
++    * AUX for software detiling. Without shaderImageInt64Atomics no shader of
++    * this device can issue a 64-bit image atomic, so the detiling (and the lost
++    * compression and fast clears of every mutable 64bpp storage image, e.g.
++    * RGBA16F render targets of Metal layers) is not needed. We don't support
++    * sparseImageInt64Atomics,
+     * so don't set the flags when using sparse, as they affect which tiling
+     * format ISL will choose.
+     */
+-   if (devinfo->ver < 20 &&
++   if (devinfo->ver < 20 && image_int64_atomics &&
+        (vk_usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        (vk_create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0 &&
+        (vk_format == VK_FORMAT_R64_SINT ||
+@@ -1355,7 +1360,8 @@
+                                          image->vk.format, format_list_info,
+                                          image->vk.create_flags, vk_usage,
+                                          isl_extra_usage_flags, aspect,
+-                                         image->vk.compr_flags);
++                                         image->vk.compr_flags,
++                                         device->vk.enabled_features.shaderImageInt64Atomics);
+ 
+       uint32_t width = image->vk.extent.width;
+       uint32_t height = image->vk.extent.height;
+@@ -1496,7 +1502,8 @@
+                                          format_list_info,
+                                          image->vk.create_flags, vk_usage,
+                                          isl_extra_usage_flags, aspect,
+-                                         image->vk.compr_flags);
++                                         image->vk.compr_flags,
++                                         device->vk.enabled_features.shaderImageInt64Atomics);
+ 
+       result = add_primary_surface(device, image, plane, plane_format,
+                                    ANV_OFFSET_IMPLICIT, plane_stride,
+@@ -1597,7 +1604,8 @@
+                                          format_list_info,
+                                          image->vk.create_flags, vk_usage,
+                                          isl_extra_usage_flags, aspect,
+-                                         image->vk.compr_flags);
++                                         image->vk.compr_flags,
++                                         device->vk.enabled_features.shaderImageInt64Atomics);
+ 
+       result = add_primary_surface(device, image, plane,
+                                    format_plane,
+@@ -2299,7 +2307,8 @@
+                                          image->vk.usage,
+                                          0,
+                                          VK_IMAGE_ASPECT_COLOR_BIT,
+-                                         image->vk.compr_flags);
++                                         image->vk.compr_flags,
++                                         device->vk.enabled_features.shaderImageInt64Atomics);
+ 
+       r = add_primary_surface(device, image, plane, plane_format,
+                               ANV_OFFSET_IMPLICIT, 0,
+@@ -2507,9 +2516,110 @@
+       }
+    }
+ 
++   anv_linear_shadow_destroy(device, image);
+    anv_image_finish(image);
+ 
+    vk_free2(&device->vk.alloc, pAllocator, image);
++}
++
++/* A Tile4 image (no aux) with the size of a LINEAR image, rendered to in its
++ * place: 3D-pipeline colour writes to linear surfaces run at a fraction of
++ * tiled speed on Gfx12.5 (blended fill 3.5 vs ~30 Gpix/s, clears ~15 GB/s),
++ * and on macOS every IOSurface render target is linear.
++ */
++/* Own lock: the allocation below takes device locks itself. */
++static simple_mtx_t lin_shadow_mtx = SIMPLE_MTX_INITIALIZER;
++
++VkImageView
++anv_linear_shadow_view(struct anv_device *device, struct anv_image *image,
++                       VkFormat format)
++{
++   VkDevice dev = anv_device_to_handle(device);
++   VkImageView view = VK_NULL_HANDLE;
++
++   simple_mtx_lock(&lin_shadow_mtx);
++   unsigned slot = ARRAY_SIZE(image->lin_shadow);
++   for (unsigned i = 0; i < ARRAY_SIZE(image->lin_shadow); i++) {
++      if (image->lin_shadow[i].view != VK_NULL_HANDLE &&
++          image->lin_shadow[i].format == format) {
++         view = image->lin_shadow[i].view;
++         goto out;
++      }
++      if (image->lin_shadow[i].view == VK_NULL_HANDLE && slot == ARRAY_SIZE(image->lin_shadow))
++         slot = i;
++   }
++   if (slot == ARRAY_SIZE(image->lin_shadow))
++      goto out;
++
++   const VkImageCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = format,
++      .extent = { image->vk.extent.width, image->vk.extent.height, 1 },
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++               (image->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT),
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   struct anv_image *simg = vk_object_zalloc(&device->vk, NULL, sizeof(*simg), VK_OBJECT_TYPE_IMAGE);
++   if (!simg)
++      goto out;
++   /* No aux: the shadow is used in GENERAL layout outside ANV's aux tracking. */
++   if (anv_image_init(device, simg, &(struct anv_image_create_info) {
++         .vk_info = &ci, .isl_extra_usage_flags = ISL_SURF_USAGE_DISABLE_AUX_BIT }) != VK_SUCCESS) {
++      vk_object_free(&device->vk, NULL, simg);
++      goto out;
++   }
++   VkImage himg = anv_image_to_handle(simg);
++   VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
++   anv_GetImageMemoryRequirements2(dev, &(VkImageMemoryRequirementsInfo2) {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = himg }, &req);
++   VkDeviceMemory mem = VK_NULL_HANDLE;
++   VkResult r = anv_AllocateMemory(dev, &(VkMemoryAllocateInfo) {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = req.memoryRequirements.size,
++      .memoryTypeIndex = ffs(req.memoryRequirements.memoryTypeBits) - 1 }, NULL, &mem);
++   if (r == VK_SUCCESS)
++      r = anv_BindImageMemory2(dev, 1, &(VkBindImageMemoryInfo) {
++         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = himg, .memory = mem });
++   if (r == VK_SUCCESS)
++      r = anv_CreateImageView(dev, &(VkImageViewCreateInfo) {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = himg,
++         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
++         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } }, NULL, &view);
++   if (r != VK_SUCCESS) {
++      view = VK_NULL_HANDLE;
++      anv_DestroyImage(dev, himg, NULL);
++      if (mem != VK_NULL_HANDLE)
++         anv_FreeMemory(dev, mem, NULL);
++      goto out;
++   }
++   image->lin_shadow[slot].format = format;
++   image->lin_shadow[slot].image = himg;
++   image->lin_shadow[slot].memory = mem;
++   image->lin_shadow[slot].view = view;
++out:
++   simple_mtx_unlock(&lin_shadow_mtx);
++   return view;
++}
++
++void
++anv_linear_shadow_destroy(struct anv_device *device, struct anv_image *image)
++{
++   VkDevice dev = anv_device_to_handle(device);
++   for (unsigned i = 0; i < ARRAY_SIZE(image->lin_shadow); i++) {
++      if (image->lin_shadow[i].view == VK_NULL_HANDLE)
++         continue;
++      anv_DestroyImageView(dev, image->lin_shadow[i].view, NULL);
++      anv_DestroyImage(dev, image->lin_shadow[i].image, NULL);
++      anv_FreeMemory(dev, image->lin_shadow[i].memory, NULL);
++      image->lin_shadow[i].view = VK_NULL_HANDLE;
++   }
+ }
+ 
+ VkResult
+diff -ru pristine/mesa/src/intel/vulkan/anv_private.h dev/mesa/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h	2026-12-19 20:49:30
++++ b/src/intel/vulkan/anv_private.h	2026-12-19 19:09:55
+@@ -3124,6 +3124,14 @@
+ }
+ 
+ void anv_device_init_blorp(struct anv_device *device);
++
++VkImageView anv_linear_shadow_view(struct anv_device *device,
++                                   struct anv_image *image, VkFormat format);
++void anv_linear_shadow_destroy(struct anv_device *device, struct anv_image *image);
++void anv_linear_shadow_copy(struct anv_cmd_buffer *cmd_buffer,
++                            const struct anv_image *src,
++                            const struct anv_image *dst,
++                            VkRect2D area, bool compute);
+ void anv_device_finish_blorp(struct anv_device *device);
+ 
+ static inline void
+@@ -4793,6 +4801,19 @@
+     * on the stack when calling vkCmdPreprocessGeneratedCommandsEXT)
+     */
+    struct anv_dgc_gfx_state dgc_state;
++
++   /* Linear colour attachments rendered through a tiled shadow in the current
++    * rendering: copy shadow -> linear at the end (only when stored), and
++    * before any draw whose fragment shader reads input attachments (XeMTL
++    * framebuffer fetch reads the attachment through a descriptor).
++    */
++   const struct anv_image *lin_shadow_src[MAX_RTS];
++   const struct anv_image *lin_shadow_dst[MAX_RTS];
++   VkRect2D lin_shadow_area;
++   uint8_t lin_shadow_mask;       /* attachments drawn through a shadow */
++   uint8_t lin_shadow_store_mask; /* ... whose result is stored */
++   struct anv_image *lin_cand[MAX_RTS]; /* big linear attachments (shadowed or not) */
++   uint32_t rp_draws;             /* draws in the current rendering */
+ };
+ 
+ /** State tracking for compute pipeline
+@@ -6144,6 +6165,21 @@
+    /* Whether the image was added to anv_device.image_private_objects list */
+    bool device_registered;
+    struct anv_image_memory_range av1_cdf_table;
++
++   /* Tiled stand-ins for a big single-sample LINEAR image used as a colour
++    * attachment (see anv_linear_shadow_*). One per attachment view format.
++    * Created lazily (own lock), destroyed with the image.
++    */
++   struct {
++      VkFormat format;
++      VkImage image;
++      VkDeviceMemory memory;
++      VkImageView view;
++   } lin_shadow[2];
++   /* Draws in the last rendering that had this (linear) image as colour
++    * attachment: the shadow pays off only for passes that draw a lot.
++    */
++   uint32_t lin_last_draws;
+ };
+ 
+ struct anv_image_opaque_capture_data {
+@@ -6592,7 +6628,8 @@
+                                 VkImageUsageFlags vk_usage,
+                                 isl_surf_usage_flags_t isl_extra_usage,
+                                 VkImageAspectFlagBits aspect,
+-                                VkImageCompressionFlagsEXT comp_flags);
++                                VkImageCompressionFlagsEXT comp_flags,
++                                bool image_int64_atomics);
+ 
+ void
+ anv_cmd_copy_addr(struct anv_cmd_buffer *cmd_buffer,
+diff -ru pristine/mesa/src/intel/vulkan/genX_cmd_buffer.c dev/mesa/src/intel/vulkan/genX_cmd_buffer.c
+--- a/src/intel/vulkan/genX_cmd_buffer.c	2026-12-19 20:49:30
++++ b/src/intel/vulkan/genX_cmd_buffer.c	2026-12-19 19:09:55
+@@ -6522,6 +6522,137 @@
+    bool fast_clear : 1;
+ };
+ 
++/* Big single-sample LINEAR colour attachments (on macOS: IOSurfaces of Metal
++ * layers, e.g. Chrome's compositor and WebGL buffers) are rendered through a
++ * Tile4 shadow: copy in on LOAD (3D: linear reads are fast), draw tiled, copy
++ * out at the end with the compute variant if stored. 3D colour writes to
++ * linear memory reach only ~15 GB/s on this GPU (blended fill 3.5 Gpix/s vs
++ * ~30 tiled). ANV_LINEAR_SHADOW=0 turns it off.
++ */
++static const VkRenderingInfo *
++linear_shadow_begin(struct anv_cmd_buffer *cmd_buffer,
++                    const VkRenderingInfo *info, VkRenderingInfo *ri,
++                    VkRenderingAttachmentInfo *atts)
++{
++   struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("ANV_LINEAR_SHADOW");
++      enabled = !(e && e[0] == '0');
++   }
++   memset(gfx->lin_shadow_src, 0, sizeof(gfx->lin_shadow_src));
++   memset(gfx->lin_shadow_dst, 0, sizeof(gfx->lin_shadow_dst));
++   gfx->lin_shadow_mask = gfx->lin_shadow_store_mask = 0;
++   memset(gfx->lin_cand, 0, sizeof(gfx->lin_cand));
++   gfx->rp_draws = 0;
++
++   const VkRect2D area = info->renderArea;
++   if (!enabled || info->colorAttachmentCount > MAX_RTS ||
++       info->viewMask != 0 || info->layerCount != 1 ||
++       (info->flags & (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
++                       VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
++       (uint64_t)area.extent.width * area.extent.height < 512 * 512)
++      return info;
++
++   bool any = false;
++   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++      atts[i] = info->pColorAttachments[i];
++      const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
++      ANV_FROM_HANDLE(anv_image_view, iview, a->imageView);
++      if (iview == NULL)
++         continue;
++      struct anv_image *image = (struct anv_image *)iview->image;
++      if (image->vk.samples != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
++          image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
++          image->n_planes != 1 ||
++          image->planes[0].primary_surface.isl.tiling != ISL_TILING_LINEAR ||
++          a->imageLayout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR)
++         continue;
++      gfx->lin_cand[i] = image;
++      /* Copy in + copy out move the area ~2x (LOAD) or ~1x through memory,
++       * about what 2 resp. 1 blended layers cost when drawn straight into
++       * linear memory; drawing into the shadow costs ~1/15 of that. Judge by
++       * the previous pass on this image (none yet: no shadow).
++       */
++      if (image->lin_last_draws < (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 4u : 2u))
++         continue;
++      VkImageView sview = anv_linear_shadow_view(cmd_buffer->device, image, iview->vk.format);
++      if (sview == VK_NULL_HANDLE)
++         continue;
++      const struct anv_image *simg = anv_image_view_from_handle(sview)->image;
++      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
++         /* Earlier writes to the linear image (render target or the compute
++          * copy-out of a previous pass) must land before we sample it.
++          */
++         anv_add_pending_pipe_bits(cmd_buffer,
++                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                                   ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
++                                   ANV_PIPE_HDC_PIPELINE_FLUSH_BIT |
++                                   ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT |
++                                   ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT |
++                                   ANV_PIPE_CS_STALL_BIT,
++                                   "linear shadow: copy in");
++         anv_linear_shadow_copy(cmd_buffer, image, simg, area, false);
++         anv_add_pending_pipe_bits(cmd_buffer,
++                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                                   ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
++                                   ANV_PIPE_CS_STALL_BIT,
++                                   "linear shadow: copied in");
++      }
++      atts[i].imageView = sview;
++      atts[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++      gfx->lin_shadow_src[i] = simg;
++      gfx->lin_shadow_dst[i] = image;
++      gfx->lin_shadow_mask |= 1u << i;
++      if (a->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
++         gfx->lin_shadow_store_mask |= 1u << i;
++      any = true;
++   }
++   if (!any)
++      return info;
++   gfx->lin_shadow_area = area;
++   *ri = *info;
++   ri->pColorAttachments = atts;
++   return ri;
++}
++
++/* Copy the shadows in mask back to their linear images. Before a draw that
++ * reads input attachments (mask = all shadowed) and at the end of rendering
++ * (mask = stored ones).
++ */
++void
++genX(cmd_buffer_linear_shadow_sync)(struct anv_cmd_buffer *cmd_buffer, uint8_t mask)
++{
++   struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
++   if (mask == 0)
++      return;
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                             ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
++                             ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT |
++                             ANV_PIPE_CS_STALL_BIT,
++                             "linear shadow: copy out");
++   u_foreach_bit(i, mask) {
++      anv_linear_shadow_copy(cmd_buffer, gfx->lin_shadow_src[i],
++                             gfx->lin_shadow_dst[i], gfx->lin_shadow_area, true);
++   }
++   /* The app's barriers after this pass describe colour-attachment writes and
++    * a following input-attachment read samples the linear image: make the
++    * data-port writes visible to both.
++    */
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                             ANV_PIPE_HDC_PIPELINE_FLUSH_BIT |
++                             ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT |
++                             ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT |
++                             ANV_PIPE_CS_STALL_BIT,
++                             "linear shadow: copied out");
++}
++
+ void genX(CmdBeginRendering)(
+     VkCommandBuffer                             commandBuffer,
+     const VkRenderingInfo*                      pRenderingInfo)
+@@ -6536,6 +6667,10 @@
+       return;
+    }
+ 
++   VkRenderingInfo lin_ri;
++   VkRenderingAttachmentInfo lin_atts[MAX_RTS];
++   pRenderingInfo = linear_shadow_begin(cmd_buffer, pRenderingInfo, &lin_ri, lin_atts);
++
+    anv_measure_beginrenderpass(cmd_buffer);
+    trace_intel_begin_render_pass(&cmd_buffer->trace);
+ 
+@@ -7252,6 +7387,14 @@
+                                      gfx->stencil_att.layout,
+                                      VK_IMAGE_ASPECT_STENCIL_BIT);
+       }
++   }
++
++   genX(cmd_buffer_linear_shadow_sync)(cmd_buffer, gfx->lin_shadow_store_mask);
++   gfx->lin_shadow_mask = gfx->lin_shadow_store_mask = 0;
++   for (uint32_t i = 0; i < MAX_RTS; i++) {
++      if (gfx->lin_cand[i] != NULL)
++         gfx->lin_cand[i]->lin_last_draws = gfx->rp_draws;
++      gfx->lin_cand[i] = NULL;
+    }
+ 
+    trace_intel_end_render_pass(&cmd_buffer->trace,
+diff -ru pristine/mesa/src/intel/vulkan/genX_cmd_draw.c dev/mesa/src/intel/vulkan/genX_cmd_draw.c
+--- a/src/intel/vulkan/genX_cmd_draw.c	2026-12-19 20:49:30
++++ b/src/intel/vulkan/genX_cmd_draw.c	2026-12-19 18:59:17
+@@ -942,6 +942,13 @@
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
+ 
++   gfx->rp_draws++;
++
++   /* Framebuffer fetch reads the attachment's linear image: bring it up to date. */
++   if (unlikely(gfx->lin_shadow_mask) && gfx->shaders[MESA_SHADER_FRAGMENT] != NULL &&
++       !BITSET_IS_EMPTY(gfx->shaders[MESA_SHADER_FRAGMENT]->bind_map.input_attachments))
++      genX(cmd_buffer_linear_shadow_sync)(cmd_buffer, gfx->lin_shadow_mask);
++
+    assert((gfx->active_stages & VK_SHADER_STAGE_COMPUTE_BIT) == 0);
+ 
+    genX(cmd_buffer_config_l3)(cmd_buffer, device->l3_config);

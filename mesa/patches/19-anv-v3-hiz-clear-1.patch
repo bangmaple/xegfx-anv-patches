@@ -1,0 +1,25 @@
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -6548,14 +6548,15 @@
+ static inline union isl_color_value
+ anv_image_hiz_clear_value(const struct anv_image *image)
+ {
+-   /* The benchmarks we're tracking tend to prefer clearing depth buffers to
+-    * 0.0f when the depth buffers are part of images with multiple aspects.
+-    * Otherwise, they tend to prefer clearing depth buffers to 1.0f.
++   /* Gfx12.x can only fast-clear depth to this one per-image value. Upstream
++    * picks 0.0f for depth+stencil images because Windows game benchmarks
++    * clear those to 0.0f. Every client of this driver goes through XeMTL
++    * (Metal: clearDepth defaults to 1.0; GL/WebGL through ANGLE: 1.0 by
++    * default), so with 0.0f every D24S8/D32S8 clear in
++    * Chrome was a slow clear (measured: all 4K MSAA D24S8 clears in three.js
++    * bloom and all Graphite D32S8 clears use 1.0). Use 1.0f for all images.
+     */
+-   if (image->n_planes == 2)
+-      return (union isl_color_value) { .f32 = { 0.0f, } };
+-   else
+-      return (union isl_color_value) { .f32 = { 1.0f, } };
++   return (union isl_color_value) { .f32 = { 1.0f, } };
+ }
+ 
+ void
