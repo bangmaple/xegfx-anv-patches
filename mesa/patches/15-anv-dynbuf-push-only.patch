@@ -1,0 +1,136 @@
+--- a/src/intel/vulkan/anv_nir_apply_pipeline_layout.c	2026-12-19 03:19:13
++++ b/src/intel/vulkan/anv_nir_apply_pipeline_layout.c	2026-12-19 03:33:04
+@@ -2250,7 +2250,8 @@
+ static bool
+ binding_should_use_surface_binding_table(const struct apply_pipeline_layout_state *state,
+                                          const struct anv_descriptor_set_binding_layout *bind_layout,
+-                                         uint32_t set, uint32_t binding)
++                                         uint32_t set, uint32_t binding,
++                                         mesa_shader_stage stage)
+ {
+    if ((bind_layout->data & ANV_DESCRIPTOR_BTI_SURFACE_STATE) == 0)
+       return false;
+@@ -2261,6 +2262,12 @@
+ 
+    if (state->set[set].binding[binding].properties &
+        BINDING_PROPERTY_NO_BINDING_TABLE)
++      return false;
++
++   if (mesa_shader_stage_is_graphics(stage) &&
++       bind_layout->dynamic_offset_index >= 0 &&
++       anv_descriptor_supports_bindless(state->pdevice,
++                                        state->set_layouts[set], bind_layout))
+       return false;
+ 
+    return true;
+@@ -2540,7 +2547,8 @@
+       state->set[set].binding[b].surface_offset = BINDLESS_OFFSET;
+       state->set[set].binding[b].sampler_offset = BINDLESS_OFFSET;
+ 
+-      if (binding_should_use_surface_binding_table(state, binding, set, b)) {
++      if (binding_should_use_surface_binding_table(state, binding, set, b,
++                                                   shader->info.stage)) {
+          if (map->surface_count + array_size * array_multiplier > MAX_BINDING_TABLE_SIZE ||
+              anv_descriptor_requires_bindless(state->pdevice, set_layout, binding) ||
+              brw_shader_stage_requires_bindless_resources(shader->info.stage)) {
+--- a/src/intel/vulkan/anv_cmd_buffer.c	2026-12-19 03:19:14
++++ b/src/intel/vulkan/anv_cmd_buffer.c	2026-12-19 03:26:13
+@@ -613,7 +613,7 @@
+    if (!bind_state)
+       return;
+ 
+-   VkShaderStageFlags dirty_stages = 0;
++   VkShaderStageFlags dirty_stages = 0, dyn_dirty_stages = 0;
+    /* If it's a push descriptor set, we have to flag things as dirty
+     * regardless of whether or not the CPU-side data structure changed as we
+     * may have edited in-place.
+@@ -647,7 +647,7 @@
+          for (uint32_t i = 0; i < count; i++) {
+             if (bind_state->dynamic_offsets[set_index].offsets[i] != (*dynamic_offsets)[i]) {
+                bind_state->dynamic_offsets[set_index].offsets[i] = (*dynamic_offsets)[i];
+-               dirty_stages |= set_layout->dynamic_offset_stages[i] & stages;
++               dyn_dirty_stages |= set_layout->dynamic_offset_stages[i] & stages;
+             }
+          }
+ 
+@@ -656,6 +656,11 @@
+       }
+    }
+ 
++   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && !set->is_push)
++      cmd_buffer->state.dynamic_offsets_dirty |= dyn_dirty_stages;
++   else
++      dirty_stages |= dyn_dirty_stages;
++
+    /* Update the push descriptor index tracking */
+    if (anv_descriptor_set_is_push(set))
+       bind_state->push_descriptor_index = set_index;
+--- a/src/intel/vulkan/anv_private.h	2026-12-19 03:19:14
++++ b/src/intel/vulkan/anv_private.h	2026-12-19 03:26:13
+@@ -4940,6 +4940,7 @@
+    VkShaderStageFlags                           push_descriptors_dirty;
+    /** Tracks the 3DSTATE_CONSTANT_* instruction that needs to be reemitted */
+    VkShaderStageFlags                           push_constants_dirty;
++   VkShaderStageFlags                           dynamic_offsets_dirty;
+ 
+    struct {
+       bool                                      dirty;
+--- a/src/intel/vulkan/genX_cmd_buffer.c	2026-10-11 02:09:06
++++ b/src/intel/vulkan/genX_cmd_buffer.c	2026-12-19 03:26:13
+@@ -3640,6 +3640,7 @@
+    case ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT: {
+       if (!sba_emitted_changed &&
+           cmd_buffer->state.descriptors_dirty == 0 &&
++          cmd_buffer->state.dynamic_offsets_dirty == 0 &&
+           cmd_buffer->state.push_descriptors_dirty == 0)
+          break;
+ 
+--- a/src/intel/vulkan/genX_cmd_draw.c	2026-12-19 03:19:13
++++ b/src/intel/vulkan/genX_cmd_draw.c	2026-12-19 03:26:24
+@@ -1116,6 +1116,22 @@
+       cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_FRAGMENT_BIT;
+ 
+    cmd_buffer->state.gfx.dirty = 0;
++}
++
++static bool
++bind_map_has_dynamic_surface(const struct anv_bind_point_state *bind_state,
++                             const struct anv_pipeline_bind_map *map)
++{
++   for (uint32_t s = 0; s < map->surface_count; s++) {
++      const struct anv_pipeline_binding *b = &map->surface_to_descriptor[s];
++      if (b->set >= MAX_SETS)
++         continue;
++      const struct anv_descriptor_set *set = bind_state->descriptors[b->set];
++      if (set == NULL || b->binding >= set->layout->binding_count ||
++          set->layout->binding[b->binding].dynamic_offset_index >= 0)
++         return true;
++   }
++   return false;
+ }
+ 
+ /** Flush binding tables & push constants programming */
+@@ -1127,6 +1143,23 @@
+ 
+    assert(gfx->base != NULL);
+ 
++   const VkShaderStageFlags dyn_dirty =
++      cmd_buffer->state.dynamic_offsets_dirty & gfx->active_stages;
++   if (dyn_dirty) {
++      for (uint32_t i = 0; i < ARRAY_SIZE(gfx->shaders); i++) {
++         const struct anv_shader *shader = gfx->shaders[i];
++         if (shader == NULL)
++            continue;
++         const VkShaderStageFlags vk_stage =
++            mesa_to_vk_shader_stage(shader->vk.stage);
++         if ((vk_stage & dyn_dirty) &&
++             bind_map_has_dynamic_surface(gfx->base, &shader->bind_map))
++            cmd_buffer->state.descriptors_dirty |= vk_stage;
++      }
++      cmd_buffer->state.push_constants_dirty |= dyn_dirty;
++      cmd_buffer->state.dynamic_offsets_dirty &= ~dyn_dirty;
++   }
++
+    cmd_buffer->state.descriptors_dirty |=
+       genX(cmd_buffer_flush_push_descriptors)(cmd_buffer,
+                                               cmd_buffer->state.gfx.base);

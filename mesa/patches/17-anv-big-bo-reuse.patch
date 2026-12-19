@@ -1,0 +1,234 @@
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -33,6 +33,7 @@
+ #include "common/intel_aux_map.h"
+ #include "util/anon_file.h"
+ #include "util/futex.h"
++#include "util/os_time.h"
+ #include "util/os_mman.h"
+ 
+ #ifdef HAVE_VALGRIND
+@@ -1523,6 +1524,8 @@
+ {
+    util_sparse_array_init(&cache->bo_map, sizeof(struct anv_bo), 1024);
+    simple_mtx_init(&cache->mutex, mtx_plain);
++   cache->big_bo_count = 0;
++   cache->big_bo_bytes = 0;
+ 
+    return VK_SUCCESS;
+ }
+@@ -1635,8 +1638,139 @@
+    }
+ 
+    return VK_SUCCESS;
++}
++
++/*
++ * browser-gpu-20261219: reuse of recently freed big BOs.
++ *
++ * Metal clients on this stack (XeMTL, e.g. Chrome's Skia Graphite through it) create and drop large render targets
++ * at animation rate: gemini.google.com's load animation allocates 4x MSAA colour + depth pairs of 34-245 MB, frees
++ * them ~0.2 s later and allocates the same sizes again (each size 4 times in 14 s).  Every new GEM object pays page
++ * allocation, zeroing and a first bind inside execbuffer (~2 us per 4 KB page on XeGfx), so each pair stalled the
++ * submitting thread for 0.1-0.25 s with the GPU idle.  As iris' bucket cache and Metal drivers' resource recycling
++ * do, a freed plain BO of at least ANV_BIG_BO_MIN is parked for ANV_BIG_BO_MAX_AGE (at most ANV_BIG_BO_SLOTS BOs and
++ * ANV_BIG_BO_CAP bytes, oldest evicted first) and handed to the next allocation of exactly the same size and flags:
++ * the GEM object, its pages, its GPU address and its binding are kept.
++ * Only process-private memory is parked (no import/export/scanout/protected/fixed-address/internal-mapped/sparse);
++ * contents are not cleared (Vulkan memory contents are undefined at allocation; the BO never leaves the process).
++ * ANV_BIG_BO_CACHE=0 turns it off.
++ */
++#define ANV_BIG_BO_MIN      (8ull << 20)
++#define ANV_BIG_BO_MAX_AGE  1500000000ull      /* ns */
++#define ANV_BIG_BO_CAP      (2ull << 30)
++
++static bool
++anv_big_bo_eligible(enum anv_bo_alloc_flags alloc_flags, uint64_t size)
++{
++   static int enabled = -1;
++   const enum anv_bo_alloc_flags ok = ANV_BO_ALLOC_HOST_COHERENT |
++                                      ANV_BO_ALLOC_HOST_CACHED |
++                                      ANV_BO_ALLOC_NO_LOCAL_MEM |
++                                      ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
++                                      ANV_BO_ALLOC_AUX_TT_ALIGNED |
++                                      ANV_BO_ALLOC_AUX_CCS |
++                                      ANV_BO_ALLOC_COMPRESSED |
++                                      ANV_BO_ALLOC_32BIT_ADDRESS;
++
++   if (enabled < 0)
++      enabled = debug_get_bool_option("ANV_BIG_BO_CACHE", true);
++   return enabled && size >= ANV_BIG_BO_MIN && size <= ANV_BIG_BO_CAP &&
++          (alloc_flags & ~ok) == 0;
++}
++
++/* cache->mutex held: close parked BO i (the normal last-release path) */
++static void
++anv_big_bo_evict(struct anv_device *device, uint32_t i)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++   struct anv_bo *bo = cache->big_bo[i];
++   const uint32_t tail = cache->big_bo_count - i - 1;
++
++   memmove(&cache->big_bo[i], &cache->big_bo[i + 1], tail * sizeof(cache->big_bo[0]));
++   memmove(&cache->big_bo_time[i], &cache->big_bo_time[i + 1], tail * sizeof(cache->big_bo_time[0]));
++   cache->big_bo_count--;
++   cache->big_bo_bytes -= bo->size;
++
++   struct anv_bo old_bo = *bo;
++   memset(bo, 0, sizeof(*bo));
++   anv_bo_finish(device, &old_bo);
++}
++
++/* cache->mutex held: drop entries that are too old, then make room for a BO of `incoming` bytes (0 = none) */
++static void
++anv_big_bo_trim(struct anv_device *device, uint64_t now, uint64_t incoming)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++
++   /* entries are kept in park order, oldest first */
++   while (cache->big_bo_count > 0 &&
++          (now - cache->big_bo_time[0] > ANV_BIG_BO_MAX_AGE ||
++           (incoming && (cache->big_bo_count == ANV_BIG_BO_SLOTS ||
++                         cache->big_bo_bytes + incoming > ANV_BIG_BO_CAP))))
++      anv_big_bo_evict(device, 0);
++}
++
++/* cache->mutex held, bo->refcount == 0: keep the BO for reuse instead of closing it */
++static bool
++anv_big_bo_park(struct anv_device *device, struct anv_bo *bo)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++   const uint64_t now = os_time_get_nano();
++
++   if (!anv_big_bo_eligible(bo->alloc_flags, bo->size) || bo->from_host_ptr || bo->map != NULL)
++      return false;
++   anv_big_bo_trim(device, now, bo->size);
++   cache->big_bo[cache->big_bo_count] = bo;
++   cache->big_bo_time[cache->big_bo_count] = now;
++   cache->big_bo_count++;
++   cache->big_bo_bytes += bo->size;
++   return true;
+ }
+ 
++/* a parked BO of exactly this size and these flags at a suitably aligned address, or NULL */
++static struct anv_bo *
++anv_big_bo_take(struct anv_device *device, const char *name, uint64_t size,
++                enum anv_bo_alloc_flags alloc_flags, uint32_t alignment)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++   struct anv_bo *bo = NULL;
++
++   if (!anv_big_bo_eligible(alloc_flags, size))
++      return NULL;
++   simple_mtx_lock(&cache->mutex);
++   anv_big_bo_trim(device, os_time_get_nano(), 0);
++   for (int i = (int)cache->big_bo_count - 1; i >= 0; i--) {
++      struct anv_bo *c = cache->big_bo[i];
++
++      if (c->size != size || c->alloc_flags != alloc_flags || (c->offset & (alignment - 1)) != 0)
++         continue;
++      const uint32_t tail = cache->big_bo_count - i - 1;
++      memmove(&cache->big_bo[i], &cache->big_bo[i + 1], tail * sizeof(cache->big_bo[0]));
++      memmove(&cache->big_bo_time[i], &cache->big_bo_time[i + 1], tail * sizeof(cache->big_bo_time[0]));
++      cache->big_bo_count--;
++      cache->big_bo_bytes -= c->size;
++      assert(c->refcount == 0);
++      c->refcount = 1;
++      c->name = name;
++      bo = c;
++      break;
++   }
++   simple_mtx_unlock(&cache->mutex);
++   return bo;
++}
++
++void
++anv_device_drain_big_bos(struct anv_device *device)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++
++   simple_mtx_lock(&cache->mutex);
++   while (cache->big_bo_count > 0)
++      anv_big_bo_evict(device, 0);
++   simple_mtx_unlock(&cache->mutex);
++}
++
++
+ VkResult
+ anv_device_alloc_bo(struct anv_device *device,
+                     const char *name,
+@@ -1727,11 +1861,24 @@
+       regions[nregions++] = device->physical->sys.region;
+    }
+ 
++   if (explicit_address == 0) {
++      *bo_out = anv_big_bo_take(device, name, size, alloc_flags, alignment);
++      if (*bo_out)
++         return VK_SUCCESS;
++   }
++
+    uint64_t actual_size;
+    uint32_t gem_handle = device->kmd_backend->gem_create(device, regions,
+                                                          nregions, size,
+                                                          alloc_flags,
+                                                          &actual_size);
++   if (gem_handle == 0) {
++      /* parked BOs hold memory: give it back and try once more */
++      anv_device_drain_big_bos(device);
++      gem_handle = device->kmd_backend->gem_create(device, regions, nregions,
++                                                   size, alloc_flags,
++                                                   &actual_size);
++   }
+    if (gem_handle == 0)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+@@ -2232,6 +2379,11 @@
+ 
+    assert(bo_is_xe_userptr ||
+           anv_device_lookup_bo(device, bo->gem_handle) == bo);
++
++   if (!bo_is_xe_userptr && anv_big_bo_park(device, bo)) {
++      simple_mtx_unlock(&cache->mutex);
++      return;
++   }
+ 
+    ANV_RMV(bo_destroy, device, bo);
+ 
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -950,14 +950,25 @@
+ #define ANV_SCRATCH_SPACE_SHIFT (6)
+ 
+ /** Implements a BO cache that ensures a 1-1 mapping of GEM BOs to anv_bos */
++#define ANV_BIG_BO_SLOTS 32
++
+ struct anv_bo_cache {
+    struct util_sparse_array bo_map;
+    simple_mtx_t mutex;
++
++   /* Recently freed big BOs kept for reuse by an allocation of the same size
++    * and flags (anv_big_bo_*, anv_allocator.c).  Protected by mutex.
++    */
++   struct anv_bo *big_bo[ANV_BIG_BO_SLOTS];
++   uint64_t big_bo_time[ANV_BIG_BO_SLOTS];
++   uint32_t big_bo_count;
++   uint64_t big_bo_bytes;
+ };
+ 
+ VkResult anv_bo_cache_init(struct anv_bo_cache *cache,
+                            struct anv_device *device);
+ void anv_bo_cache_finish(struct anv_bo_cache *cache);
++void anv_device_drain_big_bos(struct anv_device *device);
+ 
+ /* Relocations */
+ struct anv_reloc_list {
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -1600,6 +1600,7 @@
+    anv_bo_pool_finish(&device->batch_bo_pool);
+ 
+    anv_slab_bo_deinit(device);
++   anv_device_drain_big_bos(device);
+    anv_bo_cache_finish(&device->bo_cache);
+ 
+    anv_device_finish_vma_heaps(device);

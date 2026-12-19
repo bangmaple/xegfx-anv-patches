@@ -1,0 +1,145 @@
+From b88f95013c678be8acd606cd3878c76017687d07 Mon Sep 17 00:00:00 2001
+From: "Emil J. Tywoniak" <emil@tywoniak.eu>
+Date: Sat, 31 Oct 2026 11:41:34 +0100
+Subject: [PATCH] anv: re-init the HuC BRC when rate control parameters change
+
+Run the HuC BRC init pass again when a rate control update changes a
+parameter, so bitrate changes without a session reset take effect. As
+in the media driver, H.264 runs it as a BRC reset (BRCFunc 2), and the
+frame number keeps counting.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Reviewed-by: Hyunjun Ko <zzoon@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45613>
+---
+ src/intel/vulkan/anv_private.h        |  2 ++
+ src/intel/vulkan/genX_cmd_video.c     | 23 +++++++++++++++++++++++
+ src/intel/vulkan/genX_cmd_video_enc.c |  4 ++--
+ src/intel/vulkan/genX_huc_brc.h       |  7 +++++--
+ 4 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 333ff84b7fa1..87d900fbd61a 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -7208,6 +7208,8 @@ struct anv_video_rc_state {
+    /* H.264 and H.265 rate control flag bits share the same values. */
+    uint32_t rc_flags;
+    uint32_t frame_counter;
++   uint32_t brc_init_frame;
++   bool brc_reset;
+ };
+ 
+ struct anv_video_session {
+diff --git a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulkan/genX_cmd_video.c
+index 14aa484dbc43..c43602f0ba52 100644
+--- a/src/intel/vulkan/genX_cmd_video.c
++++ b/src/intel/vulkan/genX_cmd_video.c
+@@ -60,6 +60,24 @@ genX(CmdBeginVideoCodingKHR)(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++static bool
++anv_video_rc_config_changed(const struct anv_video_rc_state *a,
++                            const struct anv_video_rc_state *b)
++{
++   return a->average_bitrate != b->average_bitrate ||
++          a->max_bitrate != b->max_bitrate ||
++          a->frame_rate_num != b->frame_rate_num ||
++          a->frame_rate_den != b->frame_rate_den ||
++          a->vbv_size_bits != b->vbv_size_bits ||
++          a->vbv_initial_fullness_bits != b->vbv_initial_fullness_bits ||
++          a->min_qp != b->min_qp ||
++          a->max_qp != b->max_qp ||
++          a->gop_frame_count != b->gop_frame_count ||
++          a->idr_period != b->idr_period ||
++          a->consecutive_b_frames != b->consecutive_b_frames ||
++          a->rc_flags != b->rc_flags;
++}
++
+ void
+ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
+                                const VkVideoCodingControlInfoKHR *pCodingControlInfo)
+@@ -80,6 +98,8 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
+          vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
+       struct anv_video_session *vid = cmd_buffer->video.vid;
+       struct anv_video_rc_state *rc = &vid->rc;
++      const struct anv_video_rc_state old_rc = *rc;
++      const VkVideoEncodeRateControlModeFlagBitsKHR old_rc_mode = vid->rc_mode;
+ 
+       vid->rc_mode = rate_control_info->rateControlMode;
+ 
+@@ -130,6 +150,9 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
+          rc->consecutive_b_frames = h264_rc->consecutiveBFrameCount;
+          rc->rc_flags = h264_rc->flags;
+       }
++
++      if (vid->rc_mode != old_rc_mode || anv_video_rc_config_changed(&old_rc, rc))
++         rc->brc_reset = true;
+    }
+ }
+ 
+diff --git a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/vulkan/genX_cmd_video_enc.c
+index 5db43d4ce621..aefc72c376a3 100644
+--- a/src/intel/vulkan/genX_cmd_video_enc.c
++++ b/src/intel/vulkan/genX_cmd_video_enc.c
+@@ -1776,7 +1776,7 @@ anv_h264_brc_init_update(struct anv_cmd_buffer *cmd,
+ 
+    /* frame_counter == 0 means the HuC BRC running state has not been set
+     * up yet (fresh session or after a RESET), so run the init pass. */
+-   if (vid->rc.frame_counter == 0)
++   if (vid->rc.frame_counter == 0 || vid->rc.brc_reset)
+       anv_h264_brc_emit_huc_init(cmd, frame_info);
+    anv_h264_brc_emit_huc_update(cmd, frame_info, 0, brc_input_slb);
+ 
+@@ -3721,7 +3721,7 @@ anv_h265_encode_video(struct anv_cmd_buffer *cmd, const VkVideoEncodeInfoKHR *en
+    anv_video_emit_force_wakeup(cmd, true);
+    for (uint32_t pass = 0; pass < num_passes; pass++) {
+       if (brc_enabled) {
+-         if (pass == 0 && vid->rc.frame_counter == 0)
++         if (pass == 0 && (vid->rc.frame_counter == 0 || vid->rc.brc_reset))
+             anv_h265_brc_emit_huc_init(cmd, sps, is_low_delay);
+ 
+          anv_h265_brc_emit_huc_update(cmd, brc_update_dmem[pass],
+diff --git a/src/intel/vulkan/genX_huc_brc.h b/src/intel/vulkan/genX_huc_brc.h
+index ef16a9a190f9..ccaadb8b59d1 100644
+--- a/src/intel/vulkan/genX_huc_brc.h
++++ b/src/intel/vulkan/genX_huc_brc.h
+@@ -431,7 +431,7 @@ anv_h264_brc_fill_init_dmem(struct anv_cmd_buffer *cmd,
+    uint32_t gop = rc->gop_frame_count ? rc->gop_frame_count : 30;
+    uint32_t gop_ref_dist = MAX2(rc->consecutive_b_frames + 1, 1);
+ 
+-   dmem->BRCFunc_U8 = 0;
++   dmem->BRCFunc_U8 = rc->frame_counter ? 2 : 0;
+    dmem->INIT_BRCFlag_U16 =
+       is_cbr ? ANV_HUC_AVC_BRC_FLAG_CBR : ANV_HUC_AVC_BRC_FLAG_VBR;
+    dmem->INIT_FrameWidth_U16 = width;
+@@ -534,7 +534,7 @@ anv_h264_brc_fill_update_dmem(struct anv_cmd_buffer *cmd,
+    dmem->BRCFunc_U8 = 1;
+    uint64_t target_acc =
+       (uint64_t)MIN2(rc->vbv_initial_fullness_bits, rc->vbv_size_bits) +
+-      (uint64_t)rc->frame_counter * input_bits_per_frame;
++      (uint64_t)(rc->frame_counter - rc->brc_init_frame) * input_bits_per_frame;
+    dmem->UPD_TARGETSIZE_U32 = rc->vbv_size_bits ?
+       (uint32_t)(target_acc % rc->vbv_size_bits) : (uint32_t)target_acc;
+ 
+@@ -788,6 +788,8 @@ anv_h264_brc_emit_huc_init(struct anv_cmd_buffer *cmd,
+ 
+    memset(dmem_state.map, 0, dmem_size);
+    anv_h264_brc_fill_init_dmem(cmd, sps, dmem_state.map);
++   vid->rc.brc_init_frame = vid->rc.frame_counter;
++   vid->rc.brc_reset = false;
+ 
+    anv_h264_brc_emit_huc_common(cmd, ANV_HUC_AVC_BRC_INIT_KERNEL_DESCRIPTOR,
+                                 anv_cmd_buffer_temporary_state_address(cmd, dmem_state),
+@@ -1731,6 +1733,7 @@ anv_h265_brc_emit_huc_init(struct anv_cmd_buffer *cmd,
+ 
+    memset(dmem_state.map, 0, dmem_size);
+    anv_h265_brc_fill_init_dmem(cmd, sps, is_low_delay, dmem_state.map);
++   vid->rc.brc_reset = false;
+ 
+    anv_h265_brc_emit_huc_common(cmd, ANV_HUC_HEVC_BRC_INIT_KERNEL_DESCRIPTOR,
+                                 anv_cmd_buffer_temporary_state_address(cmd, dmem_state),
+-- 
+GitLab
+

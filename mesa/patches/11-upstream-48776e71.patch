@@ -1,0 +1,32 @@
+From 48776e71f597c299ae5bebcdd1428766b63ab7db Mon Sep 17 00:00:00 2001
+From: "Emil J. Tywoniak" <emil@tywoniak.eu>
+Date: Thu, 19 Nov 2026 15:25:59 +0100
+Subject: [PATCH] anv: keep the HEVC BRC state on re-init
+
+Re-init the HuC HEVC BRC as a reset (BRCFunc 1) once it is running,
+like H.264 does with BRCFunc 2. A full init threw away the BRC state on
+every rate control change.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Reviewed-by: Hyunjun Ko <zzoon@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46257>
+---
+ src/intel/vulkan/genX_huc_brc.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan/genX_huc_brc.h b/src/intel/vulkan/genX_huc_brc.h
+index 3b903035545b..43992418cd52 100644
+--- a/src/intel/vulkan/genX_huc_brc.h
++++ b/src/intel/vulkan/genX_huc_brc.h
+@@ -1321,7 +1321,7 @@ anv_h265_brc_fill_init_dmem(struct anv_cmd_buffer *cmd,
+    uint32_t gop = rc->gop_frame_count ? rc->gop_frame_count : 30;
+    uint32_t gop_ref_dist = MAX2(rc->consecutive_b_frames + 1, 1);
+ 
+-   dmem->BRCFunc_U32 = 0;
++   dmem->BRCFunc_U32 = rc->frame_counter ? 1 : 0;
+    /* TODO: derive the profile and level based maximum frame size */
+    dmem->UserMaxFrame = width * height;
+    dmem->ProfileLevelMaxFramePB_U32 = dmem->UserMaxFrame;
+-- 
+GitLab
+

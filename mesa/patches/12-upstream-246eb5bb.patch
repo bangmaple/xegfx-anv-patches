@@ -1,0 +1,106 @@
+From 246eb5bb3944b63a9e9aef3161c0e60efa00b803 Mon Sep 17 00:00:00 2001
+From: Arisa Snowbell <arisa.snowbell@gmail.com>
+Date: Thu, 12 Nov 2026 12:03:02 +0100
+Subject: [PATCH] anv/video: give VDEnc an intra prediction row store for H.264
+ on Gfx12.5
+
+The H.264 encode path left the Intra Prediction Row Store Buffer of
+VDENC_PIPE_BUF_ADDR_STATE at address 0, but VDEnc uses it for AVC too.
+Every macroblock then stalls on it: on DG2 a 1080p frame took about
+13 ms whatever its content (black frames, all-intra frames and QP 51
+alike, ~1.65 us per macroblock), so H.264 topped out at ~75 fps while
+H.265 and AV1 on the same engine ran at 240+ fps.
+
+Point it at the row store cache at the AVC IPDL offset, where the media
+driver keeps it (SetRowstoreCachingOffsets, RowStorePar::AVC), as the
+AV1 path already does with its own offset. The MFX intra row store is
+the same line, so it moves to the same offset.
+
+Arc Pro A40/A50 (DG2), frames uploaded from the CPU:
+
+  1280x720p60   CQP, B=2       162 -> 448 fps
+  1920x1080p60  CQP/CBR/CBR B=2  76 -> 243 fps (upload-bound)
+  2560x1440p60  VBR / CBR B=3   43 / 40 -> 146 / 143 fps
+  3840x2160p30  CBR 20 Mbps     19 -> 65 fps
+
+The streams decode without errors, and quality goes up a little (VMAF
+78.96 -> 79.71, 1% low 40.76 -> 44.89, at 1080p CBR 8 Mbps on a 30 s
+game clip). H.265 output is unchanged.
+
+Fixes: f2aeb1c21e10 ("anv/video: Make H264 encoder work on Gen125")
+Generated-by: LLM
+Reviewed-by: Hyunjun Ko <zzoon@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46231>
+---
+ src/intel/vulkan/anv_private.h        |  2 ++
+ src/intel/vulkan/genX_cmd_video_enc.c | 15 ++++++++++++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 215ea9970782..f0f822d3cbe2 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -7058,6 +7058,8 @@ struct anv_vid_mem {
+ #define ANV_AV1_ROWSTORE_DFLV_OFFSET (1536 * ANV_AV1_ROWSTORE_CACHE_LINE)
+ #define ANV_AV1_ROWSTORE_CDEF_OFFSET (1728 * ANV_AV1_ROWSTORE_CACHE_LINE)
+ 
++#define ANV_H264_ROWSTORE_IPDL_OFFSET (512 * ANV_AV1_ROWSTORE_CACHE_LINE)
++
+ enum anv_vid_mem_h264_types {
+    ANV_VID_MEM_H264_INTRA_ROW_STORE,
+    ANV_VID_MEM_H264_DEBLOCK_FILTER_ROW_STORE,
+diff --git a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/vulkan/genX_cmd_video_enc.c
+index ca5e7c35cf11..f4531ead910b 100644
+--- a/src/intel/vulkan/genX_cmd_video_enc.c
++++ b/src/intel/vulkan/genX_cmd_video_enc.c
+@@ -444,6 +444,7 @@ struct anv_vdenc_pipe_buf {
+    struct anv_address pak_obj;
+    struct anv_address tile_row_store;
+    struct anv_address cu_count;
++   uint32_t ipdl_cache_offset;
+ };
+ 
+ static void
+@@ -564,8 +565,11 @@ anv_vdenc_emit_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
+ #endif
+ 
+ #if GFX_VERx10 == 125
++      vdenc_buf.IntraPredictionRowStoreBuffer.Address =
++         (struct anv_address) { NULL, p->ipdl_cache_offset };
+       vdenc_buf.IntraPredictionRowStoreBuffer.PictureFields =
+-         ANV_VID_PIC(cmd->device, NULL);
++         ANV_VID_PIC(cmd->device, NULL,
++                     .CacheSelect = p->ipdl_cache_offset != 0);
+       vdenc_buf.ColocatedMVAVCWriteBuffer.Address = p->col_mv_avc_write;
+       vdenc_buf.ColocatedMVAVCWriteBuffer.PictureFields =
+          ANV_VID_PIC(cmd->device, p->col_mv_avc_write.bo);
+@@ -789,10 +793,18 @@ anv_h264_emit_mfx_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
+       buf.StreamOutDataDestinationAttributes =
+          ANV_VID_ATTR(cmd->device, buf.StreamOutDataDestinationAddress.bo);
+ 
++#if GFX_VERx10 == 125
++      buf.IntraRowStoreScratchBufferAddress =
++         (struct anv_address) { NULL, ANV_H264_ROWSTORE_IPDL_OFFSET };
++      buf.IntraRowStoreScratchBufferAttributes =
++         ANV_VID_ATTR(cmd->device, NULL,
++                      .RowStoreScratchBufferCacheSelect = 1);
++#else
+       buf.IntraRowStoreScratchBufferAddress =
+          ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_H264_INTRA_ROW_STORE);
+       buf.IntraRowStoreScratchBufferAttributes =
+          ANV_VID_ATTR(cmd->device, buf.IntraRowStoreScratchBufferAddress.bo);
++#endif
+ 
+       buf.DeblockingFilterRowStoreScratchAddress =
+          ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_H264_DEBLOCK_FILTER_ROW_STORE);
+@@ -1018,6 +1030,7 @@ anv_h264_emit_vdenc_pipe_buf_addr_state(struct anv_cmd_buffer *cmd,
+          anv_image_dmv_top_address(base_ref_iv, base_ref_array_layer);
+ 
+    buf.scaled_8x = anv_image_ds_4x_address(base_ref_iv, base_ref_array_layer);
++   buf.ipdl_cache_offset = ANV_H264_ROWSTORE_IPDL_OFFSET;
+ #endif
+ 
+    anv_vdenc_emit_pipe_buf_addr_state(cmd, &buf);
+-- 
+GitLab
+

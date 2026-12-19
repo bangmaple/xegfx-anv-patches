@@ -1,0 +1,23 @@
+--- /Users/change48/src/routeA/probe-isolated/xemtl-fix-20261207/disk_cache_os.c.orig	2026-10-11 03:09:06
++++ /Users/change48/src/routeA/mesa/src/util/disk_cache_os.c	2026-12-07 18:03:24
+@@ -1003,8 +1003,19 @@
+ disk_cache_enabled()
+ {
+    /* If running as a users other than the real user disable cache */
+-   if (!__normal_user())
++   if (!__normal_user()) {
++#if DETECT_OS_APPLE
++      /* macOS WindowServer starts as root and drops effective credentials
++       * (ruid=0/rgid=0 -> euid=88/egid=88). Permit disk cache only when
++       * privileges are dropped (never setuid-root) and MESA_SHADER_CACHE_DIR
++       * is explicitly configured. */
++      if (!(getuid() == 0 && geteuid() != 0 && getgid() == 0 && getegid() != 0 &&
++            os_get_option("MESA_SHADER_CACHE_DIR") != NULL))
++         return false;
++#else
+       return false;
++#endif
++   }
+ 
+    /* At user request, disable shader cache entirely.
+     * Disk cache is not enabled by default for android, for most

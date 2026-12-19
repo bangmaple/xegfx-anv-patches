@@ -1,0 +1,12 @@
+--- a/src/intel/vulkan/anv_slab_bo.c	2026-10-11 02:09:06
++++ b/src/intel/vulkan/anv_slab_bo.c	2026-12-19 03:30:48
+@@ -48,8 +48,7 @@
+                         ANV_BO_ALLOC_IMPLICIT_WRITE);
+    }
+ 
+-   if (alloc_flags == ANV_BO_ALLOC_BATCH_BUFFER_FLAGS ||
+-       alloc_flags == ANV_BO_ALLOC_BATCH_BUFFER_INTERNAL_FLAGS)
++   if (alloc_flags == ANV_BO_ALLOC_BATCH_BUFFER_INTERNAL_FLAGS)
+       return ANV_BO_SLAB_HEAP_CACHED_COHERENT_CAPTURE;
+ 
+    if (alloc_flags == ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL_FLAGS)
