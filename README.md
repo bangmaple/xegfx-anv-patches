@@ -53,6 +53,23 @@ the asm caves are in `*.s`. The driver binary itself is not in this repository. 
 `python3 -I xemtl/patch_xemtl_v3.py --icd --fmtlist --roots IN OUT && codesign -f -s - OUT`.
 `fltest.m` and `surfroots.m` are the test programs.
 
+## xesnap plugin (`xesnap/`)
+
+`xesnap.dylib` is loaded by the patched XeMTLDriver through one weak `LC_LOAD_WEAK_DYLIB` (`tools/patch_snap.py` adds it).
+It swizzles XeMTLRenderCommandEncoder / XeMTLCommandBuffer so that a render target the pass also samples is handled correctly
+(the Intel render cache is not coherent with the sampler: stale tiles in Chrome rounded clips, a cursor square). One directory
+per iteration, each with README, `src/xesnap.m`, `build.sh` and install/rollback scripts:
+
+| Directory | Approach |
+|---|---|
+| `xemtl-barrier-snap-20261220` | sample a private snapshot of the target, refreshed at a texture barrier |
+| `gpu-perf-20261221` | copy at pass start only while the target is still being sampled |
+| `gpu-perf-20261221b` | draw tracking, barrier copies only the dirty rectangle |
+| `gpu-perf-20261221c` | in-pass pipeline barrier instead of copies (snapshot kept as fallback) |
+
+Neither the built dylib nor the patched XeMTLDriver is committed. `xemtl/roundclip-tools/` holds the Metal test programs
+used to reproduce the glitch.
+
 ## License
 
 Each patch is under the license of the files it changes (Mesa and libdrm: MIT, see the Mesa source). Third-party
