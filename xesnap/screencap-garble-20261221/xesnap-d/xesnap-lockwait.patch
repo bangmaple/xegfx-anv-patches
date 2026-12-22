@@ -1,0 +1,179 @@
+--- a/src/xesnap.m
++++ b/src/xesnap.m
+@@ -1,4 +1,4 @@
+-// xemtl-barrier-snap-20261221c (gpu-perf-c): DEFAULT MODE = in-pass barrier, no copies. A pass that samples its own target gets a pipeline barrier
++// xemtl-barrier-snap-20261221d = 20261221c + lockwait (screencap-garble-20261221, see the lockwait block). (gpu-perf-c): DEFAULT MODE = in-pass barrier, no copies. A pass that samples its own target gets a pipeline barrier
+ // (nvmtl_vk_cmd_barrier: render-target cache flush + texture cache invalidate + stall) before every draw that follows a draw, which is what
+ // Mesa ANV needs for a feedback loop. The snapshot machinery below is kept as the fallback (touch /private/tmp/xemtl-self-sample-snapshot or
+ // /Library/GPUBundles/xemtl/self-sample-snapshot). Older description follows. (gpu-perf-b): 20261221 + dirty-rect tracking: draws record the scissor they can touch, a barrier/refresh
+@@ -25,8 +25,11 @@
+ #import <time.h>
+ #import <fcntl.h>
+ #import <stdio.h>
++#import <IOKit/IOKitLib.h>
++#import <IOSurface/IOSurface.h>
+ 
+-const char xemtl_barrier_snap_marker[] = "xemtl-barrier-snap-20261221c";
++const char xemtl_barrier_snap_marker[] = "xemtl-barrier-snap-20261221d";
++const char xemtl_lockwait_marker[] = "xemtl-lockwait-20261221d: WindowServer commit into a CPU-locked IOSurface waits until completed";
+ 
+ typedef __unsafe_unretained id UID;
+ #define IVP(o, off, T) (*(T *)(void *)((char *)(__bridge void *)(o) + (off)))
+@@ -168,7 +171,103 @@
+     *load = keep;
+     if (rc || !IVP(enc, oBegun, uint8_t)) { atomic_fetch_add(&gFail, 1); return NO; }
+     atomic_fetch_add(&gRefresh, 1); return YES;
++}
++
++static void report(void);
++// ---- lockwait (screencap-garble-20261221, 20261221d) -------------------------------------------------------------------
++// WindowServer locks a screenshot surface (read-only) BEFORE it draws it and reads it under that lock once the composite
++// command buffer's commit returns. In WindowServer the plugin returns at "scheduled" (kernel-wait mode: only the display
++// flip waits for the GPU), and for a page-off surface the private copy -> pages writeback ("copied out now", because the
++// accelerator refuses a current mark on a locked surface) runs later on the completion thread, before completion is
++// signalled. WindowServer then read zeros for the rows not yet copied (black top band of random height). Contract restored
++// here: a WindowServer command buffer that renders into an IOSurface which is CPU-locked at commit does not return from
++// commit until it has completed (its completed handlers run after the surface writeback). The lock state comes from
++// XeGfxAccel selector 14 (read-only / write lock counts, 0.1.31+); an older accelerator answers no and nothing changes.
++// Kill switch: /Library/GPUBundles/xemtl/disable-lockwait or /private/tmp/xemtl-lockwait-off (re-read once a second).
++static IMP oCommit;
++static char kLW;
++static _Atomic unsigned long gLwCbs, gLwChecks, gLwLocked, gLwWaits, gLwTimeouts, gLwUs, gLwUsMax, gLwNoAccel;
++static int gLwState;          // 0 untried, 1 connected, -1 unavailable (no accelerator connection or no selector 14)
++static io_connect_t gLwConn;
++static BOOL lwActive(void) {
++    static int on = -1; static _Atomic long last;
++    if (on < 0) { const char *pn = getprogname(); const char *any = getenv("XESNAP_LOCKWAIT_ANYPROC");
++        on = (pn && !strcmp(pn, "WindowServer")) || (any && any[0] == '1'); }
++    if (!on || gLwState < 0) return NO;
++    static volatile int off;
++    long now = (long)time(NULL), l = atomic_load(&last);
++    if (now != l && atomic_compare_exchange_strong(&last, &l, now))
++        off = !access("/Library/GPUBundles/xemtl/disable-lockwait", F_OK) || !access("/private/tmp/xemtl-lockwait-off", F_OK);
++    return !off;
++}
++static BOOL lwConnect(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
++        if (sv && IOServiceOpen(sv, mach_task_self(), 0x58474452u /* 'XGDR' */, &gLwConn) == KERN_SUCCESS) gLwState = 1;
++        else { gLwState = -1; atomic_fetch_add(&gLwNoAccel, 1); }
++        if (sv) IOObjectRelease(sv);
++    });
++    return gLwState > 0;
++}
++// 1 locked, 0 not locked (or surface not found), -1 the accelerator has no selector 14 (feature off for the process)
++static int lwLocked(uint32_t sid) {
++    // test only, never in WindowServer: XESNAP_LOCKWAIT_TEST_LOCKED=1 treats every render-target surface as locked, so the
++    // wait path can be checked in a test process on an accelerator without selector 14
++    static int force = -1;
++    if (force < 0) { const char *e = getenv("XESNAP_LOCKWAIT_TEST_LOCKED"), *pn = getprogname(); force = e && e[0] == '1' && !(pn && !strcmp(pn, "WindowServer")); }
++    if (force) { atomic_fetch_add(&gLwChecks, 1); return 1; }
++    if (!lwConnect()) return -1;
++    uint64_t in = sid, out[2] = { 0, 0 }; uint32_t n = 2;
++    kern_return_t r = IOConnectCallScalarMethod(gLwConn, 14, &in, 1, out, &n);
++    atomic_fetch_add(&gLwChecks, 1);
++    if (r == kIOReturnNotFound) return 0;
++    if (r != KERN_SUCCESS || n != 2) { gLwState = -1; atomic_fetch_add(&gLwNoAccel, 1); NSLog(@"xemtl-lockwait-20261221d: accelerator selector 14 answered 0x%x -- off", r); return -1; }
++    return (out[0] || out[1]) ? 1 : 0;
+ }
++static uint32_t surfIdOf(id t) {
++    if (!t) return 0;
++    if (oParent > 0) t = rootOf(t);
++    if (![t respondsToSelector:@selector(iosurface)]) return 0;
++    IOSurfaceRef s = (__bridge IOSurfaceRef)((id (*)(id, SEL))objc_msgSend)(t, @selector(iosurface));
++    return s ? IOSurfaceGetID(s) : 0;
++}
++// renderCommandEncoderWithDescriptor: remembers the IOSurfaces this command buffer renders into
++static void lwNoteTargets(id cb, MTLRenderPassDescriptor *d) {
++    if (!lwActive()) return;
++    @try {
++        NSMutableSet *ids = nil;
++        for (NSUInteger i = 0; i < 8; i++) {
++            uint32_t sid = surfIdOf([d.colorAttachments objectAtIndexedSubscript:i].texture);
++            if (!sid) continue;
++            if (!ids) { ids = objc_getAssociatedObject(cb, &kLW); if (!ids) { ids = [NSMutableSet new]; objc_setAssociatedObject(cb, &kLW, ids, OBJC_ASSOCIATION_RETAIN_NONATOMIC); } }
++            [ids addObject:@(sid)];
++        }
++    } @catch (id x) { atomic_fetch_add(&gFail, 1); }
++}
++static void w_commit(id self, SEL _cmd) {
++    NSSet *ids = lwActive() ? objc_getAssociatedObject(self, &kLW) : nil;
++    BOOL locked = NO;
++    if (ids.count) {
++        atomic_fetch_add(&gLwCbs, 1);
++        for (NSNumber *n in ids) { int r = lwLocked(n.unsignedIntValue); if (r < 0) break; if (r > 0) { locked = YES; break; } }
++    }
++    if (!locked) { ((void (*)(id, SEL))oCommit)(self, _cmd); return; }
++    atomic_fetch_add(&gLwLocked, 1);
++    // a completed handler must be added before commit; it runs after the plugin's surface writeback (nvmtl_ws_part_landed ->
++    // nvmtlSurfaceOut*, then nvmtlFinishExecution). Bounded: a command buffer that waits for an event WindowServer signals
++    // only after commit would otherwise stall the compositor.
++    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++    [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> b) { dispatch_semaphore_signal(sem); }];
++    ((void (*)(id, SEL))oCommit)(self, _cmd);
++    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC))) atomic_fetch_add(&gLwTimeouts, 1);
++    else atomic_fetch_add(&gLwWaits, 1);
++    unsigned long us = (unsigned long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000);
++    atomic_fetch_add(&gLwUs, us);
++    unsigned long m = atomic_load(&gLwUsMax); while (us > m && !atomic_compare_exchange_weak(&gLwUsMax, &m, us)) {}
++    report();
++}
+ 
+ // every 10 s per process: counters since the last report, to the log and to /private/tmp/xesnap-stats.<proc>.<pid> (rewritten each time)
+ static void report(void) {
+@@ -177,18 +276,21 @@
+     if (now - l < 10 || !atomic_compare_exchange_strong(&last, &l, now)) return;
+     unsigned long e = gEnc, r = gRefresh, p = gPassCopy, b = gBind, f = gFail, s = gSkip, bs = gBarSkip, pa = gPartial, fu = gFullRef, xp = gPxPart, xf = gPxFull, d = gDraws, ss = gSplitSample, sb = gSplitBar;
+     if (l) {
+-        char line[800];
+-        snprintf(line, sizeof line, "xemtl-barrier-snap-20261221c: %lds: encoders %lu draws %lu split-total %lu (sample/full %lu, barrier/partial %lu) barrier-skipped-nodraw %lu partial-copies %lu full-copies %lu passstart-copy %lu skipped-copy %lu bind %lu px-partial %lu px-full %lu fail %lu track %d selfenc %lu selfbar %lu mode %s",
+-            now - l, e - pe, d - pd, r - pr, ss - pss, sb - psb, bs - pbs, pa - ppa, fu - pfu, p - pp, s - ps, b - pb, xp - pxp, xf - pxf, f - pf, gTrack, (unsigned long)gSelfEnc, (unsigned long)gSelfBar, snapMode() ? "snapshot" : "barrier");
++        char line[1100];
++        snprintf(line, sizeof line, "xemtl-barrier-snap-20261221d: %lds: encoders %lu draws %lu split-total %lu (sample/full %lu, barrier/partial %lu) barrier-skipped-nodraw %lu partial-copies %lu full-copies %lu passstart-copy %lu skipped-copy %lu bind %lu px-partial %lu px-full %lu fail %lu track %d selfenc %lu selfbar %lu mode %s | xemtl-lockwait-20261221d: %s cbs %lu checks %lu locked %lu waited %lu timeouts %lu wait-us %lu max-us %lu noaccel %lu",
++            now - l, e - pe, d - pd, r - pr, ss - pss, sb - psb, bs - pbs, pa - ppa, fu - pfu, p - pp, s - ps, b - pb, xp - pxp, xf - pxf, f - pf, gTrack, (unsigned long)gSelfEnc, (unsigned long)gSelfBar, snapMode() ? "snapshot" : "barrier",
++            !oCommit ? "not-installed" : gLwState < 0 ? "unavailable" : lwActive() ? "on" : "off", (unsigned long)gLwCbs, (unsigned long)gLwChecks,
++            (unsigned long)gLwLocked, (unsigned long)gLwWaits, (unsigned long)gLwTimeouts, (unsigned long)gLwUs, (unsigned long)gLwUsMax, (unsigned long)gLwNoAccel);
+         if (1) NSLog(@"%s", line);
+         char path[160]; snprintf(path, sizeof path, "/private/tmp/xesnap-stats.%s.%d", getprogname() ?: "proc", (int)getpid());
+         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-        if (fd >= 0) { char out[1000]; int n = snprintf(out, sizeof out, "%ld %s\n", now, line); (void)write(fd, out, (size_t)n); close(fd); }
++        if (fd >= 0) { char out[1300]; int n = snprintf(out, sizeof out, "%ld %s\n", now, line); (void)write(fd, out, (size_t)n); close(fd); }
+     }
+     pe = e; pr = r; pp = p; pb = b; pf = f; ps = s; pbs = bs; ppa = pa; pfu = fu; pxp = xp; pxf = xf; pd = d; pss = ss; psb = sb;
+ }
+ static id w_rce(id self, SEL _cmd, MTLRenderPassDescriptor *d) {
+     id e = ((id (*)(id, SEL, id))oRce)(self, _cmd, d);
++    if (e && d) lwNoteTargets(self, d);
+     if (!e || !d || !enabled()) return e;
+     atomic_fetch_add(&gEnc, 1); report();
+     if (!snapMode()) return e;   // barrier mode: no pass-start copy, no state until the pass samples its own target
+@@ -277,6 +379,8 @@
+     if (!m1 || !m2 || !m3 || !m4 || !class_getInstanceMethod(T, sel_registerName("nvi"))) { gDisabledReason = 5; return YES; }
+     oRce = method_setImplementation(m1, (IMP)w_rce); oSft = method_setImplementation(m2, (IMP)w_sft);
+     oTb = method_setImplementation(m3, (IMP)w_tb); oMb = method_setImplementation(m4, (IMP)w_mb);
++    { Method m5 = class_getInstanceMethod(C, sel_registerName("commit"));
++      if (m5 && class_getInstanceMethod(C, sel_registerName("addCompletedHandler:"))) oCommit = method_setImplementation(m5, (IMP)w_commit); }
+     // draw tracking: every void draw/dispatch/executeCommands method of the encoder class; if one cannot be wrapped (non-void, float arguments,
+     // table full) tracking stays off and barriers behave as in 20261221 (split + full copy)
+     { unsigned n = 0; Method *ml = class_copyMethodList(E, &n); int ok = 1; gNDraw = 0;
+@@ -299,7 +403,7 @@
+     static int tries; static char path[1024];
+     if (ctx) strlcpy(path, (const char *)ctx, sizeof path);
+     if (gInstalled || gDisabledReason) return;
+-    if (install(path)) { if (gInstalled) NSLog(@"xemtl-barrier-snap-20261221c: active (draw tracking %d, %d draw methods)", gTrack, gNDraw); else NSLog(@"xemtl-barrier-snap-20261221c: disabled (reason %d)", gDisabledReason); return; }
++    if (install(path)) { if (gInstalled) NSLog(@"xemtl-barrier-snap-20261221d: active (draw tracking %d, %d draw methods, lockwait %s)", gTrack, gNDraw, oCommit ? "hooked" : "NOT hooked"); else NSLog(@"xemtl-barrier-snap-20261221d: disabled (reason %d)", gDisabledReason); return; }
+     if (++tries < 400) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ tryInstall(NULL); });
+ }
+ static void onImage(const struct mach_header *mh, intptr_t slide) {
+--- a/build.sh
++++ b/build.sh
+@@ -3,6 +3,6 @@
+ set -euo pipefail
+ cd "$(dirname "$0")"
+ clang -arch x86_64 -dynamiclib -fobjc-arc -O2 -Wall -mmacosx-version-min=12.0 -install_name /Library/GPUBundles/xemtl/xesnap.dylib \
+-  -framework Foundation -framework Metal -o xesnap.dylib src/xesnap.m
++  -framework Foundation -framework Metal -framework IOKit -framework IOSurface -o xesnap.dylib src/xesnap.m
+ codesign --force -s - xesnap.dylib
+ codesign -v xesnap.dylib && shasum -a 256 xesnap.dylib

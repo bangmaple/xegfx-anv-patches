@@ -1,0 +1,74 @@
+DESIGN PATCH -- NOT BUILT, NOT APPLIED.
+Part A applies to ~/hackintosh/src/gpu-core19c/tree19c-final/kexts/NVRM/accel/nvrm-accel.cpp (XeGfxAccel 0.1.30 source).
+Part B is written against the XeMTL plugin code in
+~/hackintosh/src/XeMac/archive/graphics/reference/patches/0026-plugin-marks-tile4-pageoff.patch and
+0037-plugin-numbered-marks.patch (plugin/XeMTLObjects.m, plugin/XeMTLEventSync.m). No source tree that builds the
+installed XeMTLDriver (sha256 6418657739348650...) exists on this machine, so B cannot be built here.
+Part A alone changes nothing visible (the plugin ignores the new bit); ship A and B together.
+
+Contract being restored: a WindowServer command buffer that draws into an IOSurface which a CPU lock holder will read
+(the screenshot surface: WindowServer locks it before drawing and reads it under that lock, so no lock-time page-off can
+run) must not return to WindowServer until the pixels are in the surface's pages. Today the plugin's kernel-wait mode
+returns at "scheduled", and the private-copy -> pages copy for such a surface ("copied out now") runs later, on the
+completion thread.
+
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ static unsigned int nvXeTile4Reply(unsigned int id)
+ {
+     unsigned int r = gIopXeTile4 ? 2u : 0u;
+     if (gIopXeTile4 && gIopXeCcs) r |= 4u;	// §37.14: compressed scanout is on (selector 9 takes images)
+     if (id) for (unsigned i = 0; i < 8; i++) if (gXeScanoutIds[i] == id) { r |= 1u; break; }
+     return r;
+ }
++// Selector 13 op 1 (commit mark): bit 8 = someone holds a CPU lock on the surface right now (IOSurface +0x228 read-only /
++// +0x22c write lock counts, macOS 25G241, the same fields nvXePoCurrent reads). The plugin then waits for this command
++// buffer, its copy-out included, before WindowServer's commit returns.
++static unsigned int nvXeLockedReply(unsigned int id)
++{
++    void *root = id ? nvXeSurfRoot() : nullptr;
++    void *surf = root ? _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, id, current_task()) : nullptr;
++    if (!surf) return 0;
++    const uint32_t ro = *(volatile uint32_t *)((char *)surf + 0x228), rw = *(volatile uint32_t *)((char *)surf + 0x22c);
++    ((OSObject *)surf)->release();
++    return ((ro || rw) && ro < 4096 && rw < 4096) ? 0x100u : 0u;
++}
+@@ if (sel == 13) {
+             if (id) {
+                 if (op) nvSurfLayoutSet(id, (a->scalarInput[2] & 1) != 0);
+                 if (op == 1) { seq = nvSurfMarkSeq(id, true, 0); nvXeLockWatch(id); }
+                 else if (op == 0) (void)nvSurfMarkSeq(id, false, (unsigned int)a->scalarInput[3]);
+             }
+-            a->scalarOutput[0] = nvXeTile4Reply(id);
++            a->scalarOutput[0] = nvXeTile4Reply(id) | ((id && op == 1) ? nvXeLockedReply(id) : 0u);
+             a->scalarOutput[1] = seq;
+             return kIOReturnSuccess;
+         }
+
+--- a/plugin/XeMTLEventSync.m      (reference: nvmtl_ws_mark_pending, 0037 numbered marks)
++++ b/plugin/XeMTLEventSync.m
+@@ static void nvmtl_ws_mark_pending(XeMTLCommandBuffer *cb) {
+     @synchronized (nvmtl_ws_lock()) {
+         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
+-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
++        for (NSNumber *n in ids) {
++            [nvmtl_ws_pending_holds addObject:n];
++            // selector 13 answer bit 8: the surface is CPU-locked now (a screenshot surface WindowServer reads under the
++            // lock it took before drawing) -- nothing will page it off later, so this commit must complete
++            if (nvmtl_ws_mark(n.unsignedIntValue, YES) & 0x100u) cb->_wsWaitCompleted = YES;
++        }
+     }
+
+--- a/plugin/XeMTLObjects.m        (reference: NVMTLObjects.m:5089-5090 in ~/hackintosh/src/NvGfx/plugin)
++++ b/plugin/XeMTLObjects.m
+     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
+-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
++    // a composite into a CPU-locked surface (screenshot) has no later page-off to wait for it: wait here, after which the
++    // completion path's nvmtlSurfaceOutDirtied: "copied out now" has written the pages
++    if (ws && (!nvmtl_ws_kernel_waits() || _wsWaitCompleted)) [self waitUntilCompleted]; else [self waitUntilScheduled];
+
+Requirements for B (to check in the real XeMTL source before building):
+- nvmtl_ws_mark must return selector 13's scalarOutput[0] (today it returns only success / the seq).
+- waitUntilCompleted must return only after the part-landed processing (nvmtl_ws_part_landed -> nvmtlSurfaceOut*)
+  ran for every part; if completion is signalled before surface-out, wait for the surface-out instead.
+- add BOOL _wsWaitCompleted to XeMTLCommandBuffer.
