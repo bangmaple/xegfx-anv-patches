@@ -66,6 +66,17 @@ per iteration, each with README, `src/xesnap.m`, `build.sh` and install/rollback
 | `gpu-perf-20261221` | copy at pass start only while the target is still being sampled |
 | `gpu-perf-20261221b` | draw tracking, barrier copies only the dirty rectangle |
 | `gpu-perf-20261221c` | in-pass pipeline barrier instead of copies (snapshot kept as fallback) |
+| `screencap-garble-20261221/xesnap-d` | "lockwait" for banded full-display screenshots; needs XeGfxAccel 0.1.31. Did not work live |
+| `screencap-garble-20261221/xesnap-e` | "earlymark": mark the page-off copy current at commit. Caused random 1-3 s WindowServer freezes |
+| `screencap-garble-20261221/xesnap-f` | "powait": earlymark removed, wait after commit. Stopgap: about 20 ms main-thread stalls (max 247 ms) |
+| `wsstall-20261222/xesnap-20261222a` | "markfirst": release the surface mark before the surface lock is taken. Running; effect unverified |
+
+Status 2026-12-22: the installed `xesnap.dylib` is 20261222a
+(sha256 `1c81bba314365c903c72ab9fac6e3bb817138507e3340f758362e8fd16d94b05`), with XeGfxAccel 0.1.31
+(source in [WTLNvidiaGfx](https://github.com/bangmaple/WTLNvidiaGfx), branch `hp-probook-4-g1i`). The kit READMEs were
+written when each build was staged, so "not installed" in them describes that moment. For 20261222a the stall drop and
+the absence of the black band are not yet verified. Earlier dylib sha256: d `48b02490...`, e `559552e2...`,
+f `53721ea6...` (full values in each kit's `SHA256SUMS`, where present).
 
 Neither the built dylib nor the patched XeMTLDriver is committed. `xemtl/roundclip-tools/` holds the Metal test programs
 used to reproduce the glitch.
