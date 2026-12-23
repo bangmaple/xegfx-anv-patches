@@ -11,8 +11,8 @@ archive `3a2bd89144819db99417f0b9c72989c52b81ee32c87a87becda0ce0efb7673c6`.
 ## Mesa ANV (`mesa/`)
 
 ```
-sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa        # all patches (v3)
-sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa 18     # stop after 18 (v2)
+sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa        # all patches (v4)
+sh mesa/make-tree.sh mesa-bffd9194.tar.gz work/mesa 19     # stop after 19 (v3); 18 = v2
 mesa/tools/build-mesa-perf.sh work/mesa work/build out/libvulkan_intel_perf.dylib /Library/GPUBundles/xemtl/libvulkan_intel_perf.dylib
 ```
 
@@ -34,10 +34,17 @@ meson venv, the patched libdrm prefix and `native-target.ini` under `X=` (set `X
 | 17 | anv-big-bo-reuse | ours | the last release of a private BO >= 8 MB parks it for 1.5 s (max 32 BOs / 2 GiB) for an exact-size reuse |
 | 18 | anv-gpu-shader (v2) | ours | 64bpp storage-image detiling rule only with int64 atomics, compute BLORP clears for big linear images, Tile4 linear shadow for linear render targets |
 | 19 | anv-v3-hiz-clear-1 | ours | HiZ clear value 1.0 for all depth images (every XeMTL client clears depth to 1.0), so MSAA depth clears are fast |
+| 20 | anv-next-20261223 (v4) | Mesa 26.3 branch and main; per commit in `mesa/patches/20-PICKS.txt` | 63 upstream fixes (ANV, Intel compiler, NIR/SPIR-V); 60 merged by git, 3 ported by hand |
 
 Builds of this tree used on the machine: v2 `cfe72216e0205565d379eb7593e0ccfbc73c65c07f6127e4707d7a01548eaeaa`,
-v3 (installed as `/Library/GPUBundles/xemtl/libvulkan_intel_perf.dylib`)
+v3 (installed before v4)
 `e0de21303ae03d7f57aace52606c781e5777331c12090b29f8a1b2ce2344b36f`.
+v4 (2026-12-23), sha256 `794086e570adde399f1d32a966d0128237b217f33890dcf7218a44ebed9f043c`, **is now the installed**
+`libvulkan_intel_perf.dylib` (checked by hash). Only apps in `icd-perf-apps` (Google Chrome) load it; WindowServer and
+all other apps use another library without these fixes. Before the install: two trees gave the same hash, 13 of 13 Mesa
+unit test suites and 13 of 13 off-screen GPU checks passed, and drawbench showed no measurable speed difference.
+No bug seen on this machine has been traced to any of the fixes. Chrome use, sleep/wake and video have no written result.
+
 `make-tree.sh` was checked to give a tree identical to the one those builds came from.
 
 `libdrm/patches/` holds the libdrm series of the same prefix (libdrm `b97cbde`: NvGfx 5a19a73 macos/xegfx,

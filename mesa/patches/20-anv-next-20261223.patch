@@ -1,0 +1,2938 @@
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_divergence_analysis.c dev/mesa/src/compiler/nir/nir_divergence_analysis.c
+--- base/mesa/src/compiler/nir/nir_divergence_analysis.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_divergence_analysis.c	2026-12-23 05:04:13
+@@ -409,12 +409,6 @@
+       is_divergent = false;
+       break;
+ 
+-   case nir_intrinsic_load_push_data_intel:
+-      is_divergent =
+-         (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) &&
+-         src_divergent(instr->src[0], state);
+-      break;
+-
+    case nir_intrinsic_load_ubo_uniform_block_intel:
+    case nir_intrinsic_load_ssbo_uniform_block_intel:
+    case nir_intrinsic_load_shared_uniform_block_intel:
+@@ -880,6 +874,7 @@
+    case nir_intrinsic_load_viewport_z_range_kk:
+    case nir_intrinsic_load_texture_scale:
+    case nir_intrinsic_load_inline_data_intel:
++   case nir_intrinsic_load_push_data_intel:
+    case nir_intrinsic_resource_intel:
+    case nir_intrinsic_load_push_constant: {
+       unsigned num_srcs = nir_intrinsic_infos[instr->intrinsic].num_srcs;
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_intrinsics.py dev/mesa/src/compiler/nir/nir_intrinsics.py
+--- base/mesa/src/compiler/nir/nir_intrinsics.py	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_intrinsics.py	2026-12-23 05:04:13
+@@ -2955,11 +2955,7 @@
+ 
+ # Load push data on Intel VS,TCS,TES,GS,FS stages
+ # src[] = { offset }
+-#
+-# We use the ACCESS index mostly for ACCESS_NON_UNIFORM, this allows us to
+-# preserve the semantic of load_push_constant which is always uniform
+-# regardless of the offset source.
+-load("push_data_intel", [1], [BASE, RANGE, ACCESS], [CAN_ELIMINATE, CAN_REORDER])
++load("push_data_intel", [1], [BASE, RANGE], [CAN_ELIMINATE, CAN_REORDER])
+ 
+ # Dynamic tesselation parameters (see intel_tess_config).
+ system_value("tess_config_intel", 1)
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_lower_continue_constructs.c dev/mesa/src/compiler/nir/nir_lower_continue_constructs.c
+--- base/mesa/src/compiler/nir/nir_lower_continue_constructs.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_lower_continue_constructs.c	2026-12-23 05:04:13
+@@ -87,18 +87,46 @@
+ }
+ 
+ static bool
++cf_list_ends_in_jump(struct exec_list *cf_list)
++{
++   foreach_list_typed(nir_cf_node, node, node, cf_list) {
++      if (node->type == nir_cf_node_block) {
++         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
++            return true;
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (cf_list_ends_in_jump(&nif->then_list) &&
++             cf_list_ends_in_jump(&nif->else_list))
++            return true;
++      }
++   }
++
++   return false;
++}
++
++static bool
+ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+ {
++   /* Lower phis before jump removal makes more predecessors reachable.
++    * Push their writes up the predecessor tree so newly reachable paths
++    * cannot bypass the definitions used by the writes.
++    */
++   nir_block *next_block = nir_cf_node_cf_tree_next(&nif->cf_node);
++   nir_lower_phis_to_regs_block(next_block, false);
++
+    nir_block *then_block = nir_if_last_then_block(nif);
+    nir_block *else_block = nir_if_last_else_block(nif);
+-   bool then_jumps = nir_block_ends_in_jump(then_block);
+-   bool else_jumps = nir_block_ends_in_jump(else_block);
++   /* A branch leg can also exit through jumps in both sides of a nested if.
++    * Detect this before lowering so following code is moved into the
++    * surviving branch leg before any of its jumps are removed.
++    */
++   bool then_jumps = cf_list_ends_in_jump(&nif->then_list);
++   bool else_jumps = cf_list_ends_in_jump(&nif->else_list);
+ 
+    bool progress = false;
+    progress |= lower_jump(then_block, state);
+    progress |= lower_jump(else_block, state);
+ 
+-   nir_block *next_block = nir_cf_node_cf_tree_next(&nif->cf_node);
+    bool is_empty_block = nir_cf_node_is_last(&next_block->cf_node) &&
+                          exec_list_is_empty(&next_block->instr_list);
+ 
+@@ -119,8 +147,6 @@
+        * to lower and increases control-flow depth.
+        */
+       assert(then_jumps || else_jumps);
+-      /* Lower away potential single-src phis, if there was any. */
+-      nir_lower_phis_to_regs_block(nir_cf_node_cf_tree_next(&nif->cf_node), true);
+       nir_cf_list list;
+       nir_cf_extract(&list, nir_after_cf_node(&nif->cf_node),
+                      nir_after_cf_list(state->cf_list));
+@@ -156,20 +182,17 @@
+    if (!is_empty_block && progress) {
+       /* Predicate following blocks. */
+       nir_cf_list list;
+-      nir_cf_extract(&list, nir_after_cf_node_and_phis(&nif->cf_node),
++      nir_cf_extract(&list, nir_after_cf_node(&nif->cf_node),
+                      nir_after_cf_list(state->cf_list));
+ 
+       if (nif->cf_node.parent != &state->loop->cf_node)
+          nir_cf_list_detach_ssa(&list);
+ 
+-      /* The list might be empty if the only instructions at the merge block are phis. */
+-      if (!exec_list_is_empty(&list.list)) {
+-         state->b->cursor = nir_after_cf_node_and_phis(&nif->cf_node);
+-         nir_if *if_stmt = nir_push_if(state->b, nir_load_reg(state->b, state->jump_flag));
++      state->b->cursor = nir_after_cf_node(&nif->cf_node);
++      nir_if *if_stmt = nir_push_if(state->b, nir_load_reg(state->b, state->jump_flag));
+ 
+-         nir_cf_reinsert(&list, nir_before_cf_list(&if_stmt->else_list));
+-         nir_pop_if(state->b, NULL);
+-      }
++      nir_cf_reinsert(&list, nir_before_cf_list(&if_stmt->else_list));
++      nir_pop_if(state->b, NULL);
+    }
+ 
+    return progress;
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_lower_mem_access_bit_sizes.c dev/mesa/src/compiler/nir/nir_lower_mem_access_bit_sizes.c
+--- base/mesa/src/compiler/nir/nir_lower_mem_access_bit_sizes.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_lower_mem_access_bit_sizes.c	2026-12-23 05:04:13
+@@ -232,7 +232,11 @@
+             nir_intrinsic_set_base(load, base_aligned);
+          }
+ 
+-         if (nir_intrinsic_has_range(load)) {
++         if (nir_intrinsic_has_range_base(load)) {
++            /* TODO: Calculate a smaller range if needed. */
++            nir_intrinsic_set_range_base(load, 0);
++            nir_intrinsic_set_range(load, ~0);
++         } else if (nir_intrinsic_has_range(load)) {
+             assert(nir_intrinsic_has_base(load));
+             const uint64_t orig_range = nir_intrinsic_range(load);
+             const uint32_t requested_bytes_read =
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_lower_memory_model.c dev/mesa/src/compiler/nir/nir_lower_memory_model.c
+--- base/mesa/src/compiler/nir/nir_lower_memory_model.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_lower_memory_model.c	2026-12-23 05:04:14
+@@ -38,16 +38,31 @@
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_image_deref_sparse_load:
+-      *modes = nir_src_as_deref(intrin->src[0])->modes;
++   case nir_intrinsic_image_load:
++   case nir_intrinsic_image_sparse_load:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++   case nir_intrinsic_image_heap_load:
++   case nir_intrinsic_image_heap_sparse_load:
++      *modes = nir_var_image;
+       *reads = true;
+       break;
+    case nir_intrinsic_image_deref_store:
+-      *modes = nir_src_as_deref(intrin->src[0])->modes;
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_image_heap_store:
++      *modes = nir_var_image;
+       *writes = true;
+       break;
+    case nir_intrinsic_image_deref_atomic:
+    case nir_intrinsic_image_deref_atomic_swap:
+-      *modes = nir_src_as_deref(intrin->src[0])->modes;
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++   case nir_intrinsic_image_heap_atomic:
++   case nir_intrinsic_image_heap_atomic_swap:
++      *modes = nir_var_image;
+       *reads = true;
+       *writes = true;
+       break;
+@@ -145,7 +160,7 @@
+ 
+    unsigned access = nir_intrinsic_access(intrin);
+ 
+-   if (access & (ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_COHERENT))
++   if (access & (ACCESS_CAN_REORDER | ACCESS_COHERENT))
+       return false;
+ 
+    if (*cur_modes & modes) {
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opcodes.py dev/mesa/src/compiler/nir/nir_opcodes.py
+--- base/mesa/src/compiler/nir/nir_opcodes.py	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opcodes.py	2026-12-23 05:15:22
+@@ -357,9 +357,9 @@
+                                    dst_t + str(dst_bit_size), src_t, conv_expr)
+           elif src_t == tfloat and dst_t in [tint, tuint]:
+               # SPIRV specifies that OpConvertFToU and OpConvertFToS are UB if
+-              # the input is out of range of the output.  glsl 4.60 just says
+-              # "It is undefined to convert a negative floating-point value to
+-              # an uint.", but we define the NIR opcodes the SPIRV way.
++              # the converted value is out of range of the output.  glsl 4.60
++              # just says "It is undefined to convert a negative floating-point
++              # value to an uint.", but we define the NIR opcodes the SPIRV way.
+               if dst_t == tuint:
+                    min = "0.0"
+                    # 2^dst_bit_size is a power of 2 and exactly representable
+@@ -371,7 +371,7 @@
+                    # unlike i_intN_max() which rounds up when converted.
+                    max = "{}.0".format(2 ** (dst_bit_size - 1))
+               conv_expr = f"""
+-                if (isnan(src0) || src0 < {min} || src0 >= {max}) {{
++                if (isnan(src0) || trunc(src0) < {min} || trunc(src0) >= {max}) {{
+                    poison = true;
+                    dst = 0;
+                 }} else {{
+@@ -1053,7 +1053,18 @@
+ binop("imax", tint, _2src_commutative + associative, "MAX2(src0, src1)")
+ binop("umax", tuint, _2src_commutative + associative, "MAX2(src0, src1)")
+ 
+-binop("fpow", tfloat, "", "bit_size == 64 ? pow(src0, src1) : powf(src0, src1)")
++# This is closer to IEEE powr than pow,
++# with poison restrictions from GLSL.std.450 pow.
++binop("fpow", tfloat, "", """
++if (isnan(src0)) {
++   dst = src0;
++} else if (isnan(src1)) {
++   dst = src1;
++} else {
++   dst = bit_size == 64 ? pow(src0, src1) : powf(src0, src1);
++}
++poison = src0 < 0 || (src0 == 0 && src1 <= 0);
++""")
+ 
+ binop_horiz("pack_half_2x16_split", 1, tuint32, 1, tfloat32, 1, tfloat32,
+             "pack_half_1x16(src0.x) | ((uint32_t)pack_half_1x16(src1.x) << 16)")
+@@ -1083,9 +1094,6 @@
+ 
+ opcode("ldexp", 0, tfloat, [0, 0], [tfloat, tint32], False, "", """
+ dst = (bit_size == 64) ? ldexp(src0, src1) : ldexpf(src0, src1);
+-/* flush denormals to zero. */
+-if (!isnormal(dst))
+-   dst = copysignf(0.0f, src0);
+ """)
+ 
+ binop("fcopysign_pco", tfloat, "", "bit_size == 64 ? copysign(src0, src1) : copysignf(src0, src1)")
+@@ -1165,6 +1173,8 @@
+ } else {
+    if (bit_size == 32)
+       dst = fmaf(src0, src1, src2);
++   else if (bit_size == 16)
++      dst = _mesa_reduce_double_for_f16(fma(src0, src1, src2));
+    else
+       dst = fma(src0, src1, src2);
+ }
+@@ -1181,6 +1191,8 @@
+ } else {
+    if (bit_size == 32)
+       dst = fmaf(src0, src1, src2);
++   else if (bit_size == 16)
++      dst = _mesa_reduce_double_for_f16(fma(src0, src1, src2));
+    else
+       dst = fma(src0, src1, src2);
+ }
+@@ -1316,28 +1328,28 @@
+ # GLSL bitfieldExtract()
+ opcode("ubitfield_extract", 0, tuint,
+        [0, 0, 0], [tuint, tint32, tint32], False, "", """
+-unsigned base = src0;
++uint64_t base = src0;
+ int offset = src1, bits = src2;
+ if (bits == 0) {
+    dst = 0;
+-} else if (bits < 0 || offset < 0 || offset + bits > bit_size) {
++} else if (bits < 0 || offset < 0 || (int64_t)offset + bits > bit_size) {
+    dst = 0; /* undefined per the spec */
+    poison = true;
+ } else {
+-   dst = (base >> offset) & ((1ull << bits) - 1);
++   dst = (base >> offset) & BITFIELD64_MASK(bits);
+ }
+ """)
+ opcode("ibitfield_extract", 0, tint,
+        [0, 0, 0], [tint, tint32, tint32], False, "", """
+-int base = src0;
++int64_t base = src0;
+ int offset = src1, bits = src2;
+ if (bits == 0) {
+    dst = 0;
+-} else if (offset < 0 || bits < 0 || offset + bits > bit_size) {
++} else if (offset < 0 || bits < 0 || (int64_t)offset + bits > bit_size) {
+    dst = 0;
+    poison = true;
+ } else {
+-   dst = (int32_t)((uint32_t)base << (32 - offset - bits)) >> (32 - bits); /* use sign-extending shift */
++   dst = util_mask_sign_extend(base >> offset, bits);
+ }
+ """)
+ 
+@@ -1378,15 +1390,15 @@
+ 
+ opcode("bitfield_insert", 0, tuint, [0, 0, 0, 0],
+        [tuint, tuint, tint32, tint32], False, "", """
+-unsigned base = src0, insert = src1;
++uint64_t base = src0, insert = src1;
+ int offset = src2, bits = src3;
+ if (bits == 0) {
+    dst = base;
+-} else if (offset < 0 || bits < 0 || bits + offset > 32) {
++} else if (offset < 0 || bits < 0 || (int64_t)bits + offset > bit_size) {
+    dst = 0;
+    poison = true;
+ } else {
+-   unsigned mask = ((1ull << bits) - 1) << offset;
++   uint64_t mask = BITFIELD64_MASK(bits) << offset;
+    dst = (base & ~mask) | ((insert << offset) & mask);
+ }
+ """)
+@@ -1719,9 +1731,6 @@
+ # 16-bit ldexp with 16-bit exponent for bifrost
+ opcode("ldexp16_pan", 0, tfloat16, [0, 0], [tfloat16, tint16], False, "", """
+ dst = ldexpf(src0, src1);
+-/* flush denormals to zero. */
+-if (!isnormal(dst))
+-   dst = copysignf(0.0f, src0);
+ """)
+ 
+ # vc4-specific opcodes
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_algebraic.py dev/mesa/src/compiler/nir/nir_opt_algebraic.py
+--- base/mesa/src/compiler/nir/nir_opt_algebraic.py	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_algebraic.py	2026-12-23 05:04:15
+@@ -1243,13 +1243,13 @@
+        # copysign piece because we would require extra instructions to handle
+        # the various floating point special cases. Specializing to the pow
+        # sequence lets us collapse all the sign fixup code.
+-       (('fmul', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)),
++       (('fmul(nnan)', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)),
+          ('i2f', ('iadd',           ('b2i', ('flt', 0.0, a)),
+                           ('ineg', ('b2i', ('flt', a, 0.0)))))),
+ 
+         ('bcsel', ('flt', a, 0.0),
+          ('fneg', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b))),
+-                  ('fexp2', ('fmul', ('flog2', ('fabs', a)), b))), 'true', TestStatus.XFAIL), # XFAIL is that a=0.0, b=-1.0 ends up producing inf instead of NaN (thanks to eliding an fmul(inf, 0.0))
++                  ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)))),
+ 
+        # The C spec says, "If the value of the integral part cannot be represented
+        # by the integer type, the behavior is undefined."  "Undefined" can mean
+@@ -1569,12 +1569,12 @@
+    (('sne', ('sge', a, b), 0.0), ('sge', a, b)),
+    (('seq', ('seq', a, b), 0.0), ('sne', a, b)),
+    (('seq', ('sne', a, b), 0.0), ('seq', a, b)),
+-   (('seq', ('slt', a, b), 0.0), ('sge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+-   (('seq', ('sge', a, b), 0.0), ('slt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
++   (('seq', ('slt(nnan)', a, b), 0.0), ('sge', a, b)),
++   (('seq', ('sge(nnan)', a, b), 0.0), ('slt', a, b)),
+    (('sne', ('seq', a, b), 1.0), ('sne', a, b)),
+    (('sne', ('sne', a, b), 1.0), ('seq', a, b)),
+-   (('sne', ('slt', a, b), 1.0), ('sge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+-   (('sne', ('sge', a, b), 1.0), ('slt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
++   (('sne', ('slt(nnan)', a, b), 1.0), ('sge', a, b)),
++   (('sne', ('sge(nnan)', a, b), 1.0), ('slt', a, b)),
+ 
+    # Vulkan allows us to use any rounding mode, so choose rtz because it's simple.
+    # Avoid some NaNs being converted to Inf if the lsb are cut off.
+@@ -1670,12 +1670,12 @@
+    (('fneu', ('sge', a, b), 0.0), ('fge', a, b)),
+    (('feq', ('seq', a, b), 0.0), ('fneu', a, b)),
+    (('feq', ('sne', a, b), 0.0), ('feq', a, b)),
+-   (('feq', ('slt', a, b), 0.0), ('fge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+-   (('feq', ('sge', a, b), 0.0), ('flt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
++   (('feq', ('slt(nnan)', a, b), 0.0), ('fge', a, b)),
++   (('feq', ('sge(nnan)', a, b), 0.0), ('flt', a, b)),
+    (('fneu', ('seq', a, b), 1.0), ('fneu', a, b)),
+    (('fneu', ('sne', a, b), 1.0), ('feq', a, b)),
+-   (('fneu', ('slt', a, b), 1.0), ('fge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+-   (('fneu', ('sge', a, b), 1.0), ('flt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
++   (('fneu', ('slt(nnan)', a, b), 1.0), ('fge', a, b)),
++   (('fneu', ('sge(nnan)', a, b), 1.0), ('flt', a, b)),
+ 
+    (('fneu', ('fneg', a), a), ('fneu', a, 0.0)),
+    (('feq', ('fneg', a), a), ('feq', a, 0.0)),
+@@ -1830,8 +1830,8 @@
+    (('ior', ('ishl', 'b@32', 24), ('ushr', a, 8)), ('shfr', b, a, 8), 'options->has_shfr32'),
+    (('ior', ('ishl', 'b@32', 16), ('extract_u16', a, 1)), ('shfr', b, a, 16), 'options->has_shfr32'),
+    (('ior', ('ishl', 'b@32', 8), ('extract_u8', a, 3)), ('shfr', b, a, 24), 'options->has_shfr32'),
+-   (('bcsel', ('ieq', c, 0), a, ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c))), ('shfr', b, a, c), 'options->has_shfr32', TestStatus.XFAIL),
+-   (('bcsel', ('ine', c, 0), ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c)), a), ('shfr', b, a, c), 'options->has_shfr32', TestStatus.XFAIL),
++   (('bcsel', ('ieq', ('iand', c, 0x1f), 0), a, ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c))), ('shfr', b, a, c), 'options->has_shfr32'),
++   (('bcsel', ('ine', ('iand', c, 0x1f), 0), ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c)), a), ('shfr', b, a, c), 'options->has_shfr32'),
+    (('ior', ('ishl', 'a@32', ('iadd', 32, ('ineg', b))), ('ushr@32', a, b)), ('shfr', a, a, b), 'options->has_shfr32 && !options->has_rotate32'),
+ 
+    # bfi(X, a, b) = (b & ~X) | (a & X)
+@@ -2485,10 +2485,9 @@
+    (('find_lsb', ('bitfield_reverse', 'a@32')), ('ufind_msb_rev', a), 'options->has_find_msb_rev'),
+    (('ufind_msb_rev', ('bitfield_reverse', 'a@32')), ('find_lsb', a), '!options->lower_find_lsb'),
+ 
+-   (('ifind_msb', ('f2i32(is_used_once)', a)), ('ufind_msb', ('f2i32', ('fabs', a))), 'true', TestStatus.XFAIL), # ifind_msb(f2i32(-1.0)) goes from ~0 to 0.
+-   (('ifind_msb', ('extract_u8', a, b)),       ('ufind_msb', ('extract_u8', a, b))),
+-   (('ifind_msb', ('extract_u16', a, b)),      ('ufind_msb', ('extract_u16', a, b))),
+-   (('ifind_msb', ('imax', a, 1)),             ('ufind_msb', ('imax', a, 1))),
++   (('ifind_msb', ('extract_u8', a, b)),  ('ufind_msb', ('extract_u8', a, b))),
++   (('ifind_msb', ('extract_u16', a, b)), ('ufind_msb', ('extract_u16', a, b))),
++   (('ifind_msb', ('imax', a, 1)),        ('ufind_msb', ('imax', a, 1))),
+ 
+    (('fmul', ('bcsel(is_used_once)', c, -1.0, 1.0), b), ('bcsel', c, ('fneg', b), ('fcanonicalize', b))),
+    (('fmul', ('bcsel(is_used_once)', c, 1.0, -1.0), b), ('bcsel', c, ('fcanonicalize', b), ('fneg', b))),
+@@ -2640,15 +2639,21 @@
+    (('bfm', 'bits', ('iand', 31, 'offset')), ('bfm', 'bits', 'offset')),
+    (('bfm', ('iand', 31, 'bits'), 'offset'), ('bfm', 'bits', 'offset')),
+ 
+-   # Optimizations for ubitfield_extract(value, offset, umin(bits, 32-(offset&0x1f))) and such
++   # Optimizations for ubitfield_extract(value, offset, umin(bits & 0x1f, 32-(offset&0x1f))) and such
+    (('ult', a, ('umin', ('iand', a, b), c)), False),
+    (('ult', 31, ('umin', '#bits(is_ult_32)', a)), False),
+-   (('ubfe', 'value', 'offset', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+-    ('ubfe', 'value', 'offset', 'width'), 'true', TestStatus.XFAIL),
+-   (('ibfe', 'value', 'offset', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+-    ('ibfe', 'value', 'offset', 'width'), 'true', TestStatus.XFAIL),
+-   (('bfm', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
+-    ('bfm', 'width', 'offset'), 'true', TestStatus.XFAIL),
++   (('ubfe', 'value', 'offset', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
++    ('ubfe', 'value', 'offset', 'width')),
++   (('ubfe', 'value', 'offset', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
++    ('ubfe', 'value', 'offset', 'width')),
++   (('ibfe', 'value', 'offset', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
++    ('ibfe', 'value', 'offset', 'width')),
++   (('ibfe', 'value', 'offset', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
++    ('ibfe', 'value', 'offset', 'width')),
++   (('bfm', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
++    ('bfm', 'width', 'offset')),
++   (('bfm', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
++    ('bfm', 'width', 'offset')),
+ 
+    # open-coded BFM
+    (('iadd@32', ('ishl', 1, a), -1), ('bfm', a, 0), 'options->has_bfm'),
+@@ -2667,10 +2672,10 @@
+ 
+    (('b2i32', ('ine', ('ubfe', a, b, 1), 0)), ('ubfe', a, b, 1)),
+    (('b2i32', ('ine', ('ibfe', a, b, 1), 0)), ('ubfe', a, b, 1)), # ubfe in the replacement is correct
+-   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
++   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
++   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
++   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
++   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
+ 
+    (('ine', ('iand(is_used_once)', ('ushr', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', c, b)), 0)),
+    (('ine', ('iand(is_used_once)', ('ishl', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ushr', c, b)), 0)),
+@@ -2960,7 +2965,7 @@
+         (('ior',
+          ('iand', 'base', ('inot', ('ishl', ('isub', ('ishl', 1, 'bits'), 1), 'offset'))),
+          ('iand', ('ishl', 'insert', 'offset'), ('ishl', ('isub', ('ishl', 1, 'bits'), 1), 'offset'))))),
+-        'true' if sz == 64 else 'options->lower_bitfield_insert && (!options->has_bfm || (!options->has_bfi && !options->has_bitfield_select))', TestStatus.XFAIL if sz == 64 else TestStatus.PASS),
++        'true' if sz == 64 else 'options->lower_bitfield_insert && (!options->has_bfm || (!options->has_bfi && !options->has_bitfield_select))'),
+     ]
+ 
+ for bit_size in [8, 16, 32, 64]:
+@@ -3522,8 +3527,8 @@
+ # NaN propagation: Binary opcodes. If any operand is NaN, replace it with NaN.
+ # (unary opcodes with NaN are evaluated by nir_opt_constant_folding, not here)
+ for op in ['fadd', 'fdiv', 'fmod', 'fmul', 'fpow', 'frem', 'fsub']:
+-    optimizations += [((op, '#a(is_nan)', b), NAN, 'true', TestStatus.XFAIL if op == 'fpow' else TestStatus.PASS)] # XFAIL is fpow(NaN, 0.0) producing NaN instead of 1.0.
+-    optimizations += [((op, a, '#b(is_nan)'), NAN, 'true', TestStatus.XFAIL if op == 'fpow' else TestStatus.PASS)] # some opcodes are not commutative.  XFAIL is fpow(1.0, NaN) producing NaN instead of 1.0.
++    optimizations += [((op, '#a(is_nan)', b), NAN)]
++    optimizations += [((op, a, '#b(is_nan)'), NAN)]
+ 
+ # NaN propagation: Trinary opcodes. If any operand is NaN, replace it with NaN.
+ for op in ['ffma', 'flrp']:
+@@ -3536,7 +3541,7 @@
+     optimizations += [((op, '#a(is_nan)', b), b)] # commutative
+ 
+ # NaN propagation: ldexp is NaN if the first operand is NaN.
+-optimizations += [(('ldexp', '#a(is_nan)', b), NAN, 'true', TestStatus.XFAIL)] # XFAIL is ldexp(NaN, 0.0) producing NaN instead of 0.0.
++optimizations += [(('ldexp', '#a(is_nan)', b), NAN)]
+ 
+ # NaN propagation: Dot opcodes. If any component is NaN, replace it with NaN.
+ for op in ['fdot2', 'fdot3', 'fdot4', 'fdot5', 'fdot8', 'fdot16']:
+@@ -3753,7 +3758,7 @@
+     # represent these values for upto 32 bits.
+     uintmax = float((1 << int_sz) - 1)
+     intmax = float((1 << (int_sz - 1)) - 1)
+-    intmin = float(1 << (int_sz - 1))
++    intmin = -float(1 << (int_sz - 1))
+ 
+     # Don't generate patterns that try to emit saturating conversion from
+     # 64-bit float to 8-bit integer. These are generally not supported by any
+@@ -3768,7 +3773,7 @@
+             late_optimizations.extend([
+                 # This requires is_a_number because f2i_sat(NaN) is zero, but
+                 # fmax(intmin, NaN) is intmin.
+-                ((f'f2i{int_sz}', ('fmax', f'a@{float_sz}(is_a_number)', intmin)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat', TestStatus.UNSUPPORTED), # all inputs skipped
++                ((f'f2i{int_sz}', ('fmax', f'a@{float_sz}(is_a_number)', intmin)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat'),
+ 
+                 ((f'f2i{int_sz}', ('fmin', f'a@{float_sz}(is_a_number)', intmax)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat'),
+                 ((f'f2u{int_sz}', ('fmin', f'a@{float_sz}(is_a_number)', uintmax)), (f'f2u{int_sz}_sat', a), 'options->has_f2u_sat'),
+@@ -3974,8 +3979,8 @@
+    (('~fmul@32', a, ('fadd', 2.0, ('fneg', a))),    ('flrp', a, 1.0, a), '!options->lower_flrp32'),
+ 
+    # we do these late so that we don't get in the way of creating ffmas
+-   (('fmin', ('fadd(is_used_once)', '#c', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmin', a, b)), 'true', TestStatus.XFAIL), # XFAIL is that fmin(fadd(inf, -inf), fadd(inf, 0)) produces -NaN instead of inf.
+-   (('fmax', ('fadd(is_used_once)', '#c', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmax', a, b)), 'true', TestStatus.XFAIL), # XFAIL is that fmax(fadd(-inf, inf), fadd(-inf, 0)) produces -NaN instead of -inf.
++   (('fmin', ('fadd(is_used_once)', '#c(is_finite)', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmin', a, b))),
++   (('fmax', ('fadd(is_used_once)', '#c(is_finite)', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmax', a, b))),
+ 
+    # Putting this in 'optimizations' interferes with the bcsel(a, op(b, c),
+    # op(b, d)) => op(b, bcsel(a, c, d)) transformations.  I do not know why.
+@@ -4036,12 +4041,12 @@
+    (('ibfe', a, b, 0), 0),
+ 
+    # On Intel GPUs, BFE is a 3-source instruction.  Like all 3-source
+-   # instructions on Intel GPUs, it cannot have an immediate values as
++   # instructions on Intel GPUs, it cannot have immediate values as
+    # sources.  There are also limitations on source register strides.  As a
+    # result, it is very easy for 3-source instruction combined with either
+    # loads of immediate values or copies from weird register strides to be
+    # more expensive than the primitive instructions it represents.
+-   (('ubfe', a, '#b', '#c'), ('iand', ('ushr', 0xffffffff, ('ineg', c)), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants', TestStatus.XFAIL), # XFAIL is that ubfe(1,0,0) produces 1 instead of 0
++   (('ubfe', a, '#b', '#c'), ('iand', ('bfm', c, 0), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants'),
+ 
+    # b is the lowest order bit to be extracted and c is the number of bits to
+    # extract.  The inner shift removes the bits above b + c by shifting left
+@@ -4049,15 +4054,22 @@
+    # -(b + c).  The outer shift moves the bit that was at b to bit zero.
+    # After the first shift, that bit is now at b + (32 - (b + c)) or 32 - c.
+    # This means that it must be shifted right by 32 - c or -c bits.
+-   (('ibfe', a, '#b', '#c'), ('ishr', ('ishl', a, ('ineg', ('iadd', b, c))), ('ineg', c)), 'options->avoid_ternary_with_two_constants', TestStatus.XFAIL), # XFAIL is that ibfe(1,0,0) produces 1 instead of 0
++   (('ibfe', a, '#b', '#c'),
++    ('bcsel', ('ieq', ('iand', 31, c), 0),
++     0,
++     ('bcsel', ('uge', ('iadd', ('iand', 31, b), ('iand', 31, c)), 32),
++      ('ishr', a, b),
++      ('ishr', ('ishl', a, ('ineg', ('iadd', ('iand', 31, b), ('iand', 31, c)))), ('ineg', c)))),
++    'options->avoid_ternary_with_two_constants'),
+ 
+    # Clean up no-op shifts that may result from the bfe lowerings.
+-   (('ishl', a, 0), a),
+-   (('ishl', a, -32), a),
+    (('ishr', a, 0), a),
+-   (('ishr', a, -32), a),
++   (('ishr', 'a@32', -32), a),
+    (('ushr', a, 0), a),
+ 
++   (('bcsel', True, a, b), a),
++   (('bcsel', False, a, b), b),
++
+    (('extract_i8', ('extract_i8', a, b), 0), ('extract_i8', a, b)),
+    (('extract_i8', ('extract_u8', a, b), 0), ('extract_i8', a, b)),
+    (('extract_u8', ('extract_i8', a, b), 0), ('extract_u8', a, b)),
+@@ -4324,17 +4336,17 @@
+        # Shifting less than 32 bits, so both 32-bit halves will have
+        # some data. These (and the else case) shift counts are of 32-bit
+        # values, so the shift counts are implicitly moduolo 32.
+-       ('pack_64_2x32_split', ('ishl', ('i2i32', a), b), ('ishr', ('i2i32', a),          ('iadd', ('ineg', b), 32) )),
++       ('pack_64_2x32_split', ('ishl', ('i2i32', a), b), ('ishr', ('i2i32', a),          ('iadd', ('ineg', ('iand', b, 63)), 32) )),
+        # Shifting 32 bits or more, so lower 32 bits must be zero.
+-       ('pack_64_2x32_split', 0                        , ('ishl', ('i2i32', a), ('iabs', ('iadd', ('ineg', b), 32)))))),
+-     '(options->lower_int64_options & nir_lower_shift64) != 0', TestStatus.XFAIL),
++       ('pack_64_2x32_split', 0                        , ('ishl', ('i2i32', a), ('iabs', ('iadd', ('ineg', ('iand', b, 63)), 32)))))),
++     '(options->lower_int64_options & nir_lower_shift64) != 0'),
+ 
+     (('ishl', ('u2u64', a), b),
+      ('bcsel', ('ieq', ('iand', b, 63), 0), ('u2u64', a),
+       ('bcsel', ('ilt', ('iand', b, 63), 32),
+-       ('pack_64_2x32_split', ('ishl', ('u2u32', a), b), ('ushr', ('u2u32', a),          ('iadd', ('ineg', b), 32) )),
+-       ('pack_64_2x32_split', 0                        , ('ishl', ('u2u32', a), ('iabs', ('iadd', ('ineg', b), 32)))))),
+-     '(options->lower_int64_options & nir_lower_shift64) != 0', TestStatus.XFAIL),
++       ('pack_64_2x32_split', ('ishl', ('u2u32', a), b), ('ushr', ('u2u32', a),          ('iadd', ('ineg', ('iand', b, 63)), 32) )),
++       ('pack_64_2x32_split', 0                        , ('ishl', ('u2u32', a), ('iabs', ('iadd', ('ineg', ('iand', b, 63)), 32)))))),
++     '(options->lower_int64_options & nir_lower_shift64) != 0'),
+ 
+     # If ineg64 is lowered, then the negation is not free. Try to eliminate
+     # some of the negations.
+@@ -4344,7 +4356,6 @@
+     (('isub@64', ('ineg', a), ('ineg', b)), ('isub', b, a), '(options->lower_int64_options & nir_lower_ineg64) != 0'),
+ 
+     (('imul@64', ('ineg', a), ('ineg', b)), ('imul', a, b)),
+-    (('idiv@64', ('ineg', a), ('ineg', b)), ('idiv', a, b), 'true', TestStatus.XFAIL),
+ 
+     # If the hardware can do int64, the shift is the same cost as the add. It
+     # should be fine to do this transformation unconditionally.
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_constant_folding.c dev/mesa/src/compiler/nir/nir_opt_constant_folding.c
+--- base/mesa/src/compiler/nir/nir_opt_constant_folding.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_constant_folding.c	2026-12-23 05:04:15
+@@ -502,7 +502,7 @@
+    const int ddy_idx = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+    const int min_lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
+ 
+-   if (ddx_idx < 0 || ddx_idx < 0)
++   if (ddx_idx < 0 || ddy_idx < 0)
+       return false;
+ 
+    /* min_lod is applied after the sampler bias is added, so we can't use it as lod */
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_copy_prop_vars.c dev/mesa/src/compiler/nir/nir_opt_copy_prop_vars.c
+--- base/mesa/src/compiler/nir/nir_opt_copy_prop_vars.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_copy_prop_vars.c	2026-12-23 05:04:14
+@@ -93,6 +93,8 @@
+ value_set_ssa_components(struct value *value, nir_def *def,
+                          unsigned num_components)
+ {
++   if (!value->is_ssa)
++      memset(&value->ssa, 0, sizeof(value->ssa));
+    value->is_ssa = true;
+    for (unsigned i = 0; i < num_components; i++) {
+       value->ssa.def[i] = def;
+@@ -508,6 +510,16 @@
+                                          bool *entry_removed)
+ {
+    util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
++      if (!iter->src.is_ssa) {
++         /* If this write aliases the source of some entry, get rid of it */
++         nir_deref_compare_result result =
++            nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
++         if (result & nir_derefs_may_alias_bit) {
++            copy_entry_remove(copies_array, iter, entry);
++            continue;
++         }
++      }
++
+       nir_deref_compare_result comp =
+          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+ 
+@@ -631,7 +643,17 @@
+ {
+    /* TODO: Take into account the write_mask. */
+ 
+-   lookup_entry_and_kill_aliases(state, copies, deref, write_mask, true);
++   nir_deref_path path;
++   nir_deref_and_path tmp = *deref;
++   if (!tmp._path) {
++      nir_deref_path_init(&path, tmp.instr, NULL);
++      tmp._path = &path;
++   }
++
++   lookup_entry_and_kill_aliases(state, copies, &tmp, write_mask, true);
++
++   if (!deref->_path)
++      nir_deref_path_finish(&path);
+ }
+ 
+ static struct copy_entry *
+@@ -684,6 +706,8 @@
+ 
+    if (from->is_ssa) {
+       /* Clear value if it was being used as non-SSA. */
++      if (!value->is_ssa)
++         memset(&value->ssa, 0, sizeof(value->ssa));
+       value->is_ssa = true;
+       /* Only overwrite the written components */
+       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+@@ -765,6 +789,7 @@
+    }
+ 
+    *value = entry->src;
++   assert(value->is_ssa);
+ 
+    const struct glsl_type *type = entry->dst.instr->type;
+    unsigned num_components = glsl_get_vector_elements(type);
+@@ -1002,6 +1027,12 @@
+ static void
+ print_value(struct value *value, unsigned num_components)
+ {
++   if (!value->is_ssa) {
++      printf(" %s ", glsl_get_type_name(value->deref.instr->type));
++      nir_print_deref(value->deref.instr, stdout);
++      return;
++   }
++
+    bool same_ssa = true;
+    for (unsigned i = 0; i < num_components; i++) {
+       if (value->ssa.component[i] != i ||
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_large_constants.c dev/mesa/src/compiler/nir/nir_opt_large_constants.c
+--- base/mesa/src/compiler/nir/nir_opt_large_constants.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_large_constants.c	2026-12-23 05:04:15
+@@ -162,6 +162,8 @@
+ 
+    if (a->is_constant != b->is_constant) {
+       return (int)a->is_constant - (int)b->is_constant;
++   } else if (a->is_small != b->is_small) {
++      return (int)a->is_small - (int)b->is_small;
+    } else if (a_size < b_size) {
+       return -1;
+    } else if (a_size > b_size) {
+@@ -227,8 +229,10 @@
+       info->constant_data = rzalloc_size(mem_ctx, var_size);
+    }
+ 
++   /* Booleans are special cased to be 32bit. */
++   const unsigned comp_size = bit_size == 1 ? 4 : (bit_size / 8);
+    const unsigned offset = nir_deref_instr_get_const_offset(deref, size_align);
+-   if (offset >= info->constant_data_size)
++   if (((uint64_t)offset + num_components * comp_size) > info->constant_data_size)
+       return;
+ 
+    write_mask &= nir_component_mask(num_components);
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_preamble.c dev/mesa/src/compiler/nir/nir_opt_preamble.c
+--- base/mesa/src/compiler/nir/nir_opt_preamble.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_preamble.c	2026-12-23 05:04:13
+@@ -177,7 +177,6 @@
+    case nir_intrinsic_load_cull_any_enabled_amd:
+    case nir_intrinsic_load_cull_small_triangle_precision_amd:
+    case nir_intrinsic_load_vbo_base_agx:
+-   case nir_intrinsic_load_push_data_intel:
+       return true;
+ 
+    /* Intrinsics which can be moved depending on hardware */
+@@ -198,6 +197,7 @@
+    case nir_intrinsic_load_ubo:
+    case nir_intrinsic_load_ubo_vec4:
+    case nir_intrinsic_load_push_constant:
++   case nir_intrinsic_load_push_data_intel:
+    case nir_intrinsic_get_ubo_size:
+    case nir_intrinsic_get_ssbo_size:
+    case nir_intrinsic_ballot_bitfield_extract:
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_opt_shrink_vectors.c dev/mesa/src/compiler/nir/nir_opt_shrink_vectors.c
+--- base/mesa/src/compiler/nir/nir_opt_shrink_vectors.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_opt_shrink_vectors.c	2026-12-23 05:04:15
+@@ -519,9 +519,10 @@
+       /* We don't mark the channels used if the only reader is the original phi.
+        * This can happen in the case of loops.
+        */
+-      nir_foreach_use(alu_use_src, alu_def) {
+-         if (nir_src_use_instr(alu_use_src) != &instr->instr) {
++      nir_foreach_use_including_if(alu_use_src, alu_def) {
++         if (nir_src_is_if(alu_use_src) || nir_src_use_instr(alu_use_src) != &instr->instr) {
+             mask |= src_read_mask;
++            break;
+          }
+       }
+ 
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_range_analysis.c dev/mesa/src/compiler/nir/nir_range_analysis.c
+--- base/mesa/src/compiler/nir/nir_range_analysis.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_range_analysis.c	2026-12-23 05:04:15
+@@ -1484,13 +1484,22 @@
+       return a * b;
+ }
+ 
++static uint32_t
++get_phi_scalar_key(nir_scalar scalar)
++{
++   /* search_phi_bcsel() must distinguish components, including those of constants. */
++   unsigned shift_amount = ffs(NIR_MAX_VEC_COMPONENTS) - 1;
++   return ((scalar.def->index + 1) << shift_amount) | scalar.comp;
++}
++
+ /* recursively gather at most "buf_size" phi/bcsel sources */
+ static unsigned
+ search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+ {
+-   if (_mesa_set_search(visited, scalar.def))
++   bool found = true;
++   _mesa_set_search_or_add(visited, (const void *)(uintptr_t)get_phi_scalar_key(scalar), &found);
++   if (found)
+       return 0;
+-   _mesa_set_add(visited, scalar.def);
+ 
+    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
+       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
+@@ -1916,6 +1925,38 @@
+    }
+ }
+ 
++static uint32_t uub_iadd(uint32_t max, uint32_t x, uint32_t y)
++{
++   return MIN2((uint64_t)x + y, max);
++}
++
++static uint32_t uub_shl_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
++{
++   C &= (bit_size - 1);
++   if (util_last_bit(x) + C > bit_size)
++      return (max << C) & max;
++   return x << C;
++}
++
++static uint32_t uub_imul_const(unsigned bit_size, uint32_t max, uint32_t x, uint32_t C)
++{
++   /* TODO: This is just a conservative approximation. For example:
++    * x=2 and C=129 would have a uub of 130 instead of 129.
++    */
++   uint32_t res = 0;
++
++   while (C) {
++      unsigned b = util_last_bit(C) - 1;
++      C &= ~(1u << b);
++
++      res = uub_iadd(max, res, uub_shl_const(bit_size, max, x, b));
++      /* Because we're scanning the bits in reverse, we know what the low bits are. */
++      res &= ~bitmask(b);
++   }
++
++   return res;
++}
++
+ static void
+ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *result, const uint32_t *src)
+ {
+@@ -1984,18 +2025,18 @@
+       break;
+    }
+    case nir_op_imul: {
+-      if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
+-         *result = src[0] * src[1];
+-      *result = MIN2(*result, max);
+-
+       nir_scalar src0_scalar = nir_scalar_chase_alu_src(q.scalar, 0);
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       if (nir_scalar_is_const(src0_scalar)) {
+          uint32_t const_val = nir_scalar_as_uint(src0_scalar);
+-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
++         *result = uub_imul_const(q.scalar.def->bit_size, max, src[1], const_val);
+       } else if (nir_scalar_is_const(src1_scalar)) {
+          uint32_t const_val = nir_scalar_as_uint(src1_scalar);
+-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
++         *result = uub_imul_const(q.scalar.def->bit_size, max, src[0], const_val);
++      } else {
++         if (src[0] == 0 || (src[0] * src[1]) / src[0] == src[1]) /* check overflow */
++            *result = src[0] * src[1];
++         *result = MIN2(*result, max);
+       }
+       break;
+    }
+@@ -2011,10 +2052,19 @@
+    case nir_op_ishr: {
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       uint32_t mask = q.scalar.def->bit_size - 1u;
+-      if (src[0] <= 2147483647 && nir_scalar_is_const(src1_scalar))
+-         *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+-      else
+-         *result = src[0];
++      if (src[0] <= bitmask(mask)) {
++         /* Non-negative sources behave the same as ushr. */
++         if (nir_scalar_is_const(src1_scalar))
++            *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
++         else
++            *result = src[0];
++      } else {
++         /* Sign extension can increase the unsigned value
++          * (0xfc000000 >> 26 = 0xffffffff)
++          */
++         unsigned shift = MIN2(src[1],  mask);
++         *result = (uint32_t)(util_sign_extend(src[0], q.scalar.def->bit_size) >> shift) & max;
++      }
+       break;
+    }
+    case nir_op_iadd:
+diff -ruN --no-dereference base/mesa/src/compiler/nir/nir_sweep.c dev/mesa/src/compiler/nir/nir_sweep.c
+--- base/mesa/src/compiler/nir/nir_sweep.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/nir_sweep.c	2026-12-23 05:04:14
+@@ -150,8 +150,15 @@
+ }
+ 
+ static void
+-sweep_impl(nir_shader *nir, nir_function_impl *impl)
++sweep_impl(nir_shader *nir, void *rubbish, nir_function_impl *impl)
+ {
++   /*
++    * Move ownership of impl to the temporary context
++    * old block/if/loops are still in the impl context,
++    * transfer and let liveness move them back.
++    */
++   ralloc_adopt(rubbish, impl);
++
+    ralloc_steal(nir, impl);
+ 
+    sweep_var_list(nir, &impl->locals);
+@@ -173,7 +180,7 @@
+ }
+ 
+ static void
+-sweep_function(nir_shader *nir, nir_function *f)
++sweep_function(nir_shader *nir, void *rubbish, nir_function *f)
+ {
+    ralloc_steal(nir, f);
+    ralloc_steal(nir, f->params);
+@@ -182,7 +189,7 @@
+       ralloc_steal(nir, (char *)f->params[i].name);
+ 
+    if (f->impl)
+-      sweep_impl(nir, f->impl);
++      sweep_impl(nir, rubbish, f->impl);
+ }
+ 
+ void
+@@ -210,7 +217,7 @@
+ 
+    /* Recurse into functions, stealing their contents back. */
+    foreach_list_typed(nir_function, func, node, &nir->functions) {
+-      sweep_function(nir, func);
++      sweep_function(nir, rubbish, func);
+    }
+ 
+    ralloc_steal(nir, nir->constant_data);
+diff -ruN --no-dereference base/mesa/src/compiler/nir/tests/builder_tests.cpp dev/mesa/src/compiler/nir/tests/builder_tests.cpp
+--- base/mesa/src/compiler/nir/tests/builder_tests.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/tests/builder_tests.cpp	2026-12-23 05:04:14
+@@ -69,6 +69,7 @@
+ 
+ /* Allow grouping the tests while still sharing the helpers. */
+ class nir_extract_bits_test : public nir_builder_test {};
++class nir_constant_folding_test : public nir_builder_test {};
+ 
+ } // namespace
+ 
+@@ -123,4 +124,25 @@
+ 
+    ASSERT_EQ(nir_src_comp_as_uint(val, 0), 0x06050403);
+    ASSERT_EQ(nir_src_comp_as_uint(val, 1), 0x0a090807);
++}
++
++TEST_F(nir_constant_folding_test, ffma_fp16_no_double_rounding)
++{
++   /* Exact 16-bit FMA lands just above an even-tie binary16 midpoint, where
++    * rounding double -> float -> half double-rounds down to the even value.
++    */
++   store_test_val(nir_ffma(b, nir_imm_intN_t(b, 0x3c20, 16),
++                           nir_imm_intN_t(b, 0x3c10, 16),
++                           nir_imm_intN_t(b, 0x0001, 16)));
++   store_test_val(nir_ffma_weak(b, nir_imm_intN_t(b, 0x5801, 16),
++                                nir_imm_intN_t(b, 0x3bff, 16),
++                                nir_imm_intN_t(b, 0x0401, 16)));
++
++   NIR_PASS(_, b->shader, nir_opt_constant_folding);
++
++   nir_src val0 = nir_src_for_ssa(test_val(0));
++   nir_src val1 = nir_src_for_ssa(test_val(1));
++
++   ASSERT_EQ(nir_src_as_uint(val0), 0x3c31u);
++   ASSERT_EQ(nir_src_as_uint(val1), 0x5801u);
+ }
+diff -ruN --no-dereference base/mesa/src/compiler/nir/tests/control_flow_tests.cpp dev/mesa/src/compiler/nir/tests/control_flow_tests.cpp
+--- base/mesa/src/compiler/nir/tests/control_flow_tests.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/tests/control_flow_tests.cpp	2026-12-23 05:04:13
+@@ -39,6 +39,14 @@
+    }
+ };
+ 
++class nir_lower_continue_constructs_test : public nir_test {
++protected:
++   nir_lower_continue_constructs_test()
++      : nir_test::nir_test("nir_lower_continue_constructs_test")
++   {
++   }
++};
++
+ TEST_F(nir_cf_test, delete_break_in_loop)
+ {
+    /* Create IR:
+@@ -358,27 +366,27 @@
+                                  @store_reg (%7, %0) (base=0, wrmask=x, legacy_fsat=0)
+                                  // succs: b5
+                   }
+-                  block b5:   // preds: b3 b4
+-                  32     %8 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+-                              // succs: b7
++                  block b5:  // preds: b3 b4, succs: b7
+             } else {
+-                  block b6:  // preds: b1, succs: b7
++                  block b6:// preds: b1
++                  @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
++                  // succs: b7
+             }
+             block b7:   // preds: b5 b6
+-            32     %9 = phi b5: %8, b6: %2
+-            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
++            1      %8 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                         // succs: b8 b9
+-            if %10 {
++            if %8 {
+                   block b8:  // preds: b7, succs: b10
+             } else {
+-                  block b9:// preds: b7
+-                  @use (%9)
+-                  // succs: b10
++                  block b9:   // preds: b7
++                  32     %9 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
++                              @use (%9)
++                              // succs: b10
+             }
+             block b10:  // preds: b8 b9
+-            1     %11 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
++            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                         // succs: b11 b12
+-            if %11 {
++            if %10 {
+                   block b11:// preds: b10
+                   break
+                   // succs: b14
+@@ -461,27 +469,27 @@
+                                  @store_reg (%9, %0) (base=0, wrmask=x, legacy_fsat=0)
+                                  // succs: b11
+                   }
+-                  block b11:  // preds: b9 b10
+-                  32    %10 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
+-                              // succs: b13
++                  block b11:  // preds: b9 b10, succs: b13
+             } else {
+-                  block b12:  // preds: b1, succs: b13
++                  block b12:// preds: b1
++                  @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
++                  // succs: b13
+             }
+             block b13:  // preds: b11 b12
+-            32    %11 = phi b11: %10, b12: %2
+-            1     %12 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
++            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                         // succs: b14 b15
+-            if %12 {
++            if %10 {
+                   block b14:  // preds: b13, succs: b16
+             } else {
+-                  block b15:// preds: b13
+-                  @use (%11)
+-                  // succs: b16
++                  block b15:  // preds: b13
++                  32    %11 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
++                              @use (%11)
++                              // succs: b16
+             }
+             block b16:  // preds: b14 b15
+-            1     %13 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
++            1     %12 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                         // succs: b17 b18
+-            if %13 {
++            if %12 {
+                   block b17:// preds: b16
+                   break
+                   // succs: b20
+@@ -523,48 +531,270 @@
+       decl_function main () (entrypoint)
+ 
+       impl main {
+-         block b0:  // preds:
+-         32    %0 = @decl_reg (num_components=1, num_array_elems=0, bit_size=1, divergent=1)
+-         32    %1 = undefined
+-         32    %2 = undefined
++         block b0:   // preds:
++         32     %0 = @decl_reg (num_components=1, num_array_elems=0, bit_size=32, divergent=1)
++         32     %1 = @decl_reg (num_components=1, num_array_elems=0, bit_size=1, divergent=1)
++         32     %2 = undefined
++         32     %3 = undefined
+                      // succs: b1
+          loop {
+-            block b1:  // preds: b0 b10
+-            1     %3 = load_const (false)
+-                        @store_reg (%3 (false), %0) (base=0, wrmask=x, legacy_fsat=0)
+-            1     %4 = @unit_test_uniform_input (base=0)
++            block b1:   // preds: b0 b13
++            1      %4 = load_const (false)
++                        @store_reg (%4 (false), %1) (base=0, wrmask=x, legacy_fsat=0)
++            1      %5 = @unit_test_uniform_input (base=0)
+                         // succs: b2 b6
+-            if %4 {
+-                  block b2:  // preds: b1
+-                  1     %5 = @unit_test_uniform_input (base=1)
++            if %5 {
++                  block b2:   // preds: b1
++                  1      %6 = @unit_test_uniform_input (base=1)
+                            // succs: b3 b4
+-                  if %5 {
+-                     block b3:  // preds: b2
+-                     1     %6 = load_const (true)
+-                                 @store_reg (%6 (true), %0) (base=0, wrmask=x, legacy_fsat=0)
++                  if %6 {
++                     block b3:   // preds: b2
++                     1      %7 = load_const (true)
++                                 @store_reg (%7 (true), %1) (base=0, wrmask=x, legacy_fsat=0)
+                                  // succs: b5
+                   } else {
+-                     block b4:  // preds: b2, succs: b5
++                     block b4:// preds: b2
++                     @store_reg (%2, %0) (base=0, wrmask=x, legacy_fsat=0)
++                     // succs: b5
+                   }
+                   block b5:  // preds: b3 b4, succs: b7
+             } else {
+-                  block b6:  // preds: b1, succs: b7
++                  block b6:// preds: b1
++                  @store_reg (%3, %0) (base=0, wrmask=x, legacy_fsat=0)
++                  // succs: b7
+             }
+-            block b7:  // preds: b5 b6
+-            32    %7 = phi b5: %1, b6: %2
+-            1     %8 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
++            block b7:   // preds: b5 b6
++            1      %8 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
+                         // succs: b8 b9
+             if %8 {
+-                  block b8:// preds: b7
++                  block b8:  // preds: b7, succs: b10
++            } else {
++                  block b9:   // preds: b7
++                  32     %9 = @load_reg (%0) (base=0, legacy_fabs=0, legacy_fneg=0)
++                           // succs: b10
++            }
++            block b10:  // preds: b8 b9
++            1     %10 = @load_reg (%1) (base=0, legacy_fabs=0, legacy_fneg=0)
++                        // succs: b11 b12
++            if %10 {
++                  block b11:// preds: b10
+                   break
+-                  // succs: b11
++                  // succs: b14
+             } else {
+-                  block b9:  // preds: b7, succs: b10
++                  block b12:  // preds: b10, succs: b13
+             }
+-            block b10:  // preds: b9, succs: b1
++            block b13:  // preds: b12, succs: b1
+          }
+-         block b11:  // preds: b8, succs: b12
+-         block b12:
++         block b14:  // preds: b11, succs: b15
++         block b15:
++      }
++   )"));
++}
++
++TEST_F(nir_lower_continue_constructs_test, nested_continue_unreachable_phi_predecessor)
++{
++   nir_loop *loop = nir_push_loop(b);
++   nir_loop_add_continue_construct(loop);
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1));
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
++   nir_def *value = nir_unit_test_uniform_input(b, 1, 32, 2);
++   nir_push_else(b, NULL);
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 3));
++   nir_jump(b, nir_jump_continue);
++   nir_push_else(b, NULL);
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
++   nir_push_else(b, NULL);
++   nir_def *other = nir_unit_test_uniform_input(b, 1, 32, 4);
++   nir_pop_if(b, NULL);
++   nir_use(b, nir_if_phi(b, value, other));
++   nir_break_if(b, nir_unit_test_uniform_input(b, 1, 1, 5));
++   nir_pop_loop(b, NULL);
++
++   nir_validate_shader(b->shader, "before lowering continue constructs");
++   ASSERT_TRUE(nir_lower_continue_constructs(b->shader));
++   nir_validate_shader(b->shader, "after lowering continue constructs");
++
++   check_nir_string(NIR_REFERENCE_SHADER(R"(
++      shader: MESA_SHADER_COMPUTE
++      name: nir_lower_continue_constructs_test
++      workgroup_size: 1, 1, 1
++      max_subgroup_size: 128
++      min_subgroup_size: 1
++      decl_function main () (entrypoint)
++
++      impl main {
++          block b0:   // preds:
++          32     %0 = undefined
++                      // succs: b1
++          loop {
++              block b1:   // preds: b0 b16
++              32     %1 = phi b0: %0, b16: %12
++              1      %2 = load_const (false)
++              1      %3 = @unit_test_uniform_input (base=0)
++                          // succs: b2 b9
++              if %3 {
++                  block b2:   // preds: b1
++                  1      %4 = @unit_test_uniform_input (base=1)
++                              // succs: b3 b4
++                  if %4 {
++                      block b3:   // preds: b2
++                      32     %5 = @unit_test_uniform_input (base=2)
++                                  // succs: b8
++                  } else {
++                      block b4:   // preds: b2
++                      1      %6 = @unit_test_uniform_input (base=3)
++                                  // succs: b5 b6
++                      if %6 {
++                          block b5:   // preds: b4
++                          1      %7 = load_const (true)
++                                      // succs: b7
++                      } else {
++                          block b6:// preds: b4
++                          break
++                          // succs: b17
++                      }
++                      block b7:  // preds: b5, succs: b8
++                  }
++                  block b8:   // preds: b3 b7
++                  1      %8 = phi b3: %2 (false), b7: %7 (true)
++                  32     %9 = phi b3: %5, b7: %1
++                              // succs: b10
++              } else {
++                  block b9:   // preds: b1
++                  32    %10 = @unit_test_uniform_input (base=4)
++                              // succs: b10
++              }
++              block b10:  // preds: b8 b9
++              1     %11 = phi b8: %8, b9: %2 (false)
++              32    %12 = phi b8: %9, b9: %10
++                          // succs: b11 b12
++              if %11 {
++                  block b11:  // preds: b10, succs: b16
++              } else {
++                  block b12:  // preds: b10
++                              @use (%12)
++                  1     %13 = @unit_test_uniform_input (base=5)
++                              // succs: b13 b14
++                  if %13 {
++                      block b13:// preds: b12
++                      break
++                      // succs: b17
++                  } else {
++                      block b14:  // preds: b12, succs: b15
++                  }
++                  block b15:  // preds: b14, succs: b16
++              }
++              block b16:  // preds: b11 b15, succs: b1
++          }
++          block b17:  // preds: b6 b13, succs: b18
++          block b18:
++      }
++   )"));
++}
++
++TEST_F(nir_lower_continue_constructs_test, nested_continue_unreachable_value)
++{
++   nir_loop *loop = nir_push_loop(b);
++   nir_loop_add_continue_construct(loop);
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1));
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
++   nir_def *value = nir_unit_test_uniform_input(b, 1, 32, 2);
++   nir_push_else(b, NULL);
++   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 3));
++   nir_jump(b, nir_jump_continue);
++   nir_push_else(b, NULL);
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
++   nir_use(b, value);
++   nir_push_else(b, NULL);
++   nir_def *other = nir_unit_test_uniform_input(b, 1, 32, 4);
++   nir_pop_if(b, NULL);
++   nir_use(b, nir_if_phi(b, value, other));
++   nir_break_if(b, nir_unit_test_uniform_input(b, 1, 1, 5));
++   nir_pop_loop(b, NULL);
++
++   nir_validate_shader(b->shader, "before lowering continue constructs");
++   ASSERT_TRUE(nir_lower_continue_constructs(b->shader));
++   nir_validate_shader(b->shader, "after lowering continue constructs");
++
++   check_nir_string(NIR_REFERENCE_SHADER(R"(
++      shader: MESA_SHADER_COMPUTE
++      name: nir_lower_continue_constructs_test
++      workgroup_size: 1, 1, 1
++      max_subgroup_size: 128
++      min_subgroup_size: 1
++      decl_function main () (entrypoint)
++
++      impl main {
++          block b0:   // preds:
++          32     %0 = undefined
++                      // succs: b1
++          loop {
++              block b1:   // preds: b0 b16
++              32     %1 = phi b0: %0, b16: %12
++              1      %2 = load_const (false)
++              1      %3 = @unit_test_uniform_input (base=0)
++                          // succs: b2 b9
++              if %3 {
++                  block b2:   // preds: b1
++                  1      %4 = @unit_test_uniform_input (base=1)
++                              // succs: b3 b4
++                  if %4 {
++                      block b3:   // preds: b2
++                      32     %5 = @unit_test_uniform_input (base=2)
++                                  @use (%5)
++                                  // succs: b8
++                  } else {
++                      block b4:   // preds: b2
++                      1      %6 = @unit_test_uniform_input (base=3)
++                                  // succs: b5 b6
++                      if %6 {
++                          block b5:   // preds: b4
++                          1      %7 = load_const (true)
++                                      // succs: b7
++                      } else {
++                          block b6:// preds: b4
++                          break
++                          // succs: b17
++                      }
++                      block b7:  // preds: b5, succs: b8
++                  }
++                  block b8:   // preds: b3 b7
++                  1      %8 = phi b3: %2 (false), b7: %7 (true)
++                  32     %9 = phi b3: %5, b7: %1
++                              // succs: b10
++              } else {
++                  block b9:   // preds: b1
++                  32    %10 = @unit_test_uniform_input (base=4)
++                              // succs: b10
++              }
++              block b10:  // preds: b8 b9
++              1     %11 = phi b8: %8, b9: %2 (false)
++              32    %12 = phi b8: %9, b9: %10
++                          // succs: b11 b12
++              if %11 {
++                  block b11:  // preds: b10, succs: b16
++              } else {
++                  block b12:  // preds: b10
++                              @use (%12)
++                  1     %13 = @unit_test_uniform_input (base=5)
++                              // succs: b13 b14
++                  if %13 {
++                      block b13:// preds: b12
++                      break
++                      // succs: b17
++                  } else {
++                      block b14:  // preds: b12, succs: b15
++                  }
++                  block b15:  // preds: b14, succs: b16
++              }
++              block b16:  // preds: b11 b15, succs: b1
++          }
++          block b17:  // preds: b6 b13, succs: b18
++          block b18:
+       }
+    )"));
+ }
+diff -ruN --no-dereference base/mesa/src/compiler/nir/tests/core_tests.cpp dev/mesa/src/compiler/nir/tests/core_tests.cpp
+--- base/mesa/src/compiler/nir/tests/core_tests.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/tests/core_tests.cpp	2026-12-23 05:04:15
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "nir_test.h"
++#include "nir_constant_expressions.h"
+ 
+ namespace {
+ 
+@@ -115,6 +116,41 @@
+    ASSERT_TRUE(nir_cursors_equal(c, nir_before_impl(b->impl)));
+ 
+    nir_validate_shader(b->shader, "after remove_and_dce");
++}
++
++TEST(nir_constant_expressions_test, float_to_int_range)
++{
++   static const struct {
++      nir_op op;
++      unsigned src_bit_size;
++      double value;
++      bool poison;
++      int64_t result;
++   } cases[] = {
++      {nir_op_f2i8, 32, -128.9, false, INT8_MIN},
++      {nir_op_f2i8, 32, -129.0, true},
++      {nir_op_f2i8, 32, 127.9, false, INT8_MAX},
++      {nir_op_f2i8, 32, 128.0, true},
++      {nir_op_f2i32, 64, -2147483648.9, false, INT32_MIN},
++      {nir_op_f2u8, 32, -0.9, false, 0},
++      {nir_op_f2u8, 32, -1.0, true},
++   };
++
++   for (const auto &c : cases) {
++      const unsigned dst_bit_size = nir_alu_type_get_type_size(nir_op_infos[c.op].output_type);
++      nir_const_value src = nir_const_value_for_float(c.value, c.src_bit_size);
++      nir_const_value *srcs[] = {&src};
++      nir_const_value dst = {};
++      uint16_t poison = 0;
++
++      nir_eval_const_opcode(c.op, &dst, &poison, 1, c.src_bit_size, srcs, 0);
++
++      SCOPED_TRACE(testing::Message() << nir_op_infos[c.op].name << "(" << c.value << ")");
++      EXPECT_EQ(poison != 0, c.poison);
++      if (!c.poison) {
++         EXPECT_EQ(nir_const_value_as_int(dst, dst_bit_size), c.result);
++      }
++   }
+ }
+ 
+ }
+diff -ruN --no-dereference base/mesa/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp dev/mesa/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp
+--- base/mesa/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp	2026-12-23 05:04:15
+@@ -260,6 +260,26 @@
+    nir_validate_shader(b->shader, NULL);
+ }
+ 
++TEST_F(nir_opt_shrink_vectors_test, opt_shrink_phis_comparison_used_by_if)
++{
++   nir_if *nif = nir_push_if(b, nir_flt_imm(b, nir_channel(b, in_def, 0), 0.0f));
++   nir_def *neg = nir_fneg(b, in_def);
++   nir_pop_if(b, nif);
++   nir_def *phi = nir_if_phi(b, neg, in_def);
++
++   nir_def *equal = nir_ball_fequal2(b, phi, nir_imm_vec2(b, 1, 2));
++   nif = nir_push_if(b, equal);
++   nir_store_var(b, out_var, nir_channel(b, phi, 1), 1);
++   nir_pop_if(b, nif);
++
++   nir_validate_shader(b->shader, NULL);
++   nir_opt_shrink_vectors(b->shader, false);
++   nir_validate_shader(b->shader, NULL);
++
++   EXPECT_EQ(phi->num_components, 2);
++   check_swizzle(&nir_def_as_alu(equal)->src[0], "xy");
++}
++
+ TEST_F(nir_opt_shrink_vectors_test, opt_shrink_phis_loop_simple)
+ {
+    /* Test that the phi is shrinked in the following case.
+diff -ruN --no-dereference base/mesa/src/compiler/spirv/meson.build dev/mesa/src/compiler/spirv/meson.build
+--- base/mesa/src/compiler/spirv/meson.build	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/spirv/meson.build	2026-12-23 05:04:14
+@@ -105,6 +105,7 @@
+         'tests/volatile.cpp',
+         'tests/cmat.cpp',
+         'tests/control_flow_tests.cpp',
++        'tests/matrix_multiply.cpp',
+         'tests/non_semantic.cpp',
+         'tests/workarounds.cpp',
+       ),
+diff -ruN --no-dereference base/mesa/src/compiler/spirv/spirv_to_nir.c dev/mesa/src/compiler/spirv/spirv_to_nir.c
+--- base/mesa/src/compiler/spirv/spirv_to_nir.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/spirv/spirv_to_nir.c	2026-12-23 05:04:13
+@@ -4613,7 +4613,6 @@
+                      "MakeTexelVisible requires NonPrivateTexel to also be set.");
+          uint32_t arg = image_operand_arg(b, w, count, 5,
+                                           SpvImageOperandsMakeTexelVisibleMask);
+-         semantics = SpvMemorySemanticsMakeVisibleMask;
+          scope = vtn_constant_uint(b, w[arg]);
+       }
+ 
+@@ -4656,7 +4655,6 @@
+                      "MakeTexelAvailable requires NonPrivateTexel to also be set.");
+          uint32_t arg = image_operand_arg(b, w, count, 4,
+                                           SpvImageOperandsMakeTexelAvailableMask);
+-         semantics = SpvMemorySemanticsMakeAvailableMask;
+          scope = vtn_constant_uint(b, w[arg]);
+       }
+ 
+@@ -4844,6 +4842,17 @@
+    SpvMemorySemanticsMask before_semantics;
+    SpvMemorySemanticsMask after_semantics;
+    vtn_split_barrier_semantics(b, semantics, &before_semantics, &after_semantics);
++
++   /* Unlike memory semantics of barriers, MakeTexelVisible/Available apply to
++    * this access, so visibility happens before the read and availability after
++    * the write.
++    */
++   if (operands & SpvImageOperandsMakeTexelVisibleMask)
++      before_semantics |= SpvMemorySemanticsMakeVisibleMask |
++                          SpvMemorySemanticsImageMemoryMask;
++   if (operands & SpvImageOperandsMakeTexelAvailableMask)
++      after_semantics |= SpvMemorySemanticsMakeAvailableMask |
++                         SpvMemorySemanticsImageMemoryMask;
+ 
+    if (before_semantics)
+       vtn_emit_memory_barrier(b, scope, before_semantics);
+diff -ruN --no-dereference base/mesa/src/compiler/spirv/tests/matrix_multiply.cpp dev/mesa/src/compiler/spirv/tests/matrix_multiply.cpp
+--- base/mesa/src/compiler/spirv/tests/matrix_multiply.cpp	1970-01-01 08:00:00
++++ dev/mesa/src/compiler/spirv/tests/matrix_multiply.cpp	2026-12-23 05:04:14
+@@ -0,0 +1,356 @@
++/*
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <cctype>
++#include <sstream>
++#include <string>
++
++#include <gtest/gtest.h>
++
++#include "util/memstream.h"
++
++#include "helpers.h"
++
++namespace {
++
++// Normalizes a nir program string:
++// - skip empty lines
++// - collapse whitespace to a single space
++// - treat '#' as an end-of-line comment
++std::string
++normalize_nir(const char *text)
++{
++   std::istringstream in(text);
++   std::string out;
++   std::string line;
++
++   while (std::getline(in, line)) {
++      std::string collapsed;
++      bool in_space = true; /* trim leading whitespace */
++      for (unsigned char c : line) {
++         if (c == '#') {
++            break;
++         }
++         if (std::isspace(c)) {
++            if (!in_space) {
++               collapsed.push_back(' ');
++               in_space = true;
++            }
++         } else {
++            collapsed.push_back(static_cast<char>(c));
++            in_space = false;
++         }
++      }
++      if (!collapsed.empty() && collapsed.back() == ' ') {
++         // Remove trailing space.
++         collapsed.pop_back();
++      }
++      if (!collapsed.empty()) {
++         if (!out.empty())
++            out.push_back('\n');
++         out += collapsed;
++      }
++   }
++
++   return out;
++}
++
++class MatrixMultiply : public spirv_test {
++protected:
++   void TearDown() override
++   {
++      free(shader_text);
++   }
++
++   // Generates the nir string, saving it in `shader_text`.
++   char *to_string(nir_shader *s)
++   {
++      free(shader_text);
++      shader_text = nullptr;
++      size_t result_size = 0;
++      struct u_memstream mem;
++      if (u_memstream_open(&mem, &shader_text, &result_size)) {
++         FILE *memf = u_memstream_get(&mem);
++         nir_print_shader(s, memf);
++         u_memstream_close(&mem);
++      }
++      return shader_text;
++   }
++
++   // Checks the nir shader (stored in the data member of spirv_test)
++   // matches the given implementation.
++   void check_nir_impl(const char *expected_impl)
++   {
++      ASSERT_NE(shader, nullptr);
++      nir_validate_shader(shader, "after spirv_to_nir");
++
++      char *text = to_string(shader);
++      ASSERT_NE(text, nullptr);
++
++      const char *impl = strstr(text, "impl main {");
++      ASSERT_NE(impl, nullptr) << text;
++
++      EXPECT_EQ(normalize_nir(expected_impl), normalize_nir(impl))
++         << "Full NIR:\n" << text;
++   }
++
++   char *shader_text = nullptr;
++};
++
++/* (3 rows x 2 cols) * (2 rows x 2 cols), in GLSL: mat2x3 * mat2x2 */
++TEST_F(MatrixMultiply, Mul2x3By2x2)
++{
++   /*  A = (1 4)   B = (10 30)
++           (2 5)       (20 40)
++           (3 6)
++
++       A * B = ( 1*10+4*20  1*30+4*40 )
++               ( 2*10+5*20  2*30+5*40 )
++               ( 3*10+6*20  3*30+6*40 )
++   */
++   /*
++       ; Extra arguments for spirv-as --target-env spv1.0
++
++                     OpCapability Shader
++                     OpMemoryModel Logical GLSL450
++                     OpEntryPoint GLCompute %main "main"
++                     OpExecutionMode %main LocalSize 1 1 1
++                     OpName %main "main"
++                     OpName %out "out"
++             %void = OpTypeVoid
++               %fn = OpTypeFunction %void
++            %float = OpTypeFloat 32
++          %v2float = OpTypeVector %float 2
++          %v3float = OpTypeVector %float 3
++           %mat2x2 = OpTypeMatrix %v2float 2
++           %mat2x3 = OpTypeMatrix %v3float 2
++      %_ptr_fn_m32 = OpTypePointer Function %mat2x3
++               %f1 = OpConstant %float 1
++               %f2 = OpConstant %float 2
++               %f3 = OpConstant %float 3
++               %f4 = OpConstant %float 4
++               %f5 = OpConstant %float 5
++               %f6 = OpConstant %float 6
++              %f10 = OpConstant %float 10
++              %f20 = OpConstant %float 20
++              %f30 = OpConstant %float 30
++              %f40 = OpConstant %float 40
++             %a_c0 = OpConstantComposite %v3float %f1 %f2 %f3
++             %a_c1 = OpConstantComposite %v3float %f4 %f5 %f6
++                %a = OpConstantComposite %mat2x3 %a_c0 %a_c1
++             %b_c0 = OpConstantComposite %v2float %f10 %f20
++             %b_c1 = OpConstantComposite %v2float %f30 %f40
++                %b = OpConstantComposite %mat2x2 %b_c0 %b_c1
++             %main = OpFunction %void None %fn
++            %entry = OpLabel
++              %out = OpVariable %_ptr_fn_m32 Function
++             %prod = OpMatrixTimesMatrix %mat2x3 %a %b
++                     OpStore %out %prod
++                     OpReturn
++                     OpFunctionEnd
++    */
++   static const uint32_t words[] = {
++      0x07230203, 0x00010600, 0x00070000, 0x0000001d, 0x00000000, 0x00020011,
++      0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x0005000f, 0x00000005,
++      0x00000001, 0x6e69616d, 0x00000000, 0x00060010, 0x00000001, 0x00000011,
++      0x00000001, 0x00000001, 0x00000001, 0x00040005, 0x00000001, 0x6e69616d,
++      0x00000000, 0x00030005, 0x00000002, 0x0074756f, 0x00020013, 0x00000003,
++      0x00030021, 0x00000004, 0x00000003, 0x00030016, 0x00000005, 0x00000020,
++      0x00040017, 0x00000006, 0x00000005, 0x00000002, 0x00040017, 0x00000007,
++      0x00000005, 0x00000003, 0x00040018, 0x00000008, 0x00000006, 0x00000002,
++      0x00040018, 0x00000009, 0x00000007, 0x00000002, 0x00040020, 0x0000000a,
++      0x00000007, 0x00000009, 0x0004002b, 0x00000005, 0x0000000b, 0x3f800000,
++      0x0004002b, 0x00000005, 0x0000000c, 0x40000000, 0x0004002b, 0x00000005,
++      0x0000000d, 0x40400000, 0x0004002b, 0x00000005, 0x0000000e, 0x40800000,
++      0x0004002b, 0x00000005, 0x0000000f, 0x40a00000, 0x0004002b, 0x00000005,
++      0x00000010, 0x40c00000, 0x0004002b, 0x00000005, 0x00000011, 0x41200000,
++      0x0004002b, 0x00000005, 0x00000012, 0x41a00000, 0x0004002b, 0x00000005,
++      0x00000013, 0x41f00000, 0x0004002b, 0x00000005, 0x00000014, 0x42200000,
++      0x0006002c, 0x00000007, 0x00000015, 0x0000000b, 0x0000000c, 0x0000000d,
++      0x0006002c, 0x00000007, 0x00000016, 0x0000000e, 0x0000000f, 0x00000010,
++      0x0005002c, 0x00000009, 0x00000017, 0x00000015, 0x00000016, 0x0005002c,
++      0x00000006, 0x00000018, 0x00000011, 0x00000012, 0x0005002c, 0x00000006,
++      0x00000019, 0x00000013, 0x00000014, 0x0005002c, 0x00000008, 0x0000001a,
++      0x00000018, 0x00000019, 0x00050036, 0x00000003, 0x00000001, 0x00000000,
++      0x00000004, 0x000200f8, 0x0000001b, 0x0004003b, 0x0000000a, 0x00000002,
++      0x00000007, 0x00050092, 0x00000009, 0x0000001c, 0x00000017, 0x0000001a,
++      0x0003003e, 0x00000002, 0x0000001c, 0x000100fd, 0x00010038,
++   };
++
++   get_nir(ARRAY_SIZE(words), words, MESA_SHADER_COMPUTE);
++
++   check_nir_impl(R"(
++      impl main {
++          decl_var  INTERP_MODE_NONE none mat2x3 out
++          block b0:   // preds:
++          32x3   %0 = load_const (0x3f800000, 0x40000000, 0x40400000) = (1.000000, 2.000000, 3.000000)
++          32x3   %1 = load_const (0x40800000, 0x40a00000, 0x40c00000) = (4.000000, 5.000000, 6.000000)
++          32x2   %2 = load_const (0x41200000, 0x41a00000) = (10.000000, 20.000000)
++          32x2   %3 = load_const (0x41f00000, 0x42200000) = (30.000000, 40.000000)
++          #  %5 is column 0 of the result:
++          #    %4 = vec3(4*20, 5*20, 6*20)
++          #    %5 = %4 + vec3(1*10, 2*10, 3*10)
++          32x3   %4 = fmul %1 (4.000000, 5.000000, 6.000000), %2 (10.000000, 20.000000).yyy
++          32x3   %5 = ffma_weak %0 (1.000000, 2.000000, 3.000000), %2 (10.000000, 20.000000).xxx, %4
++          #  %7 is column 1 of the result:
++          #    %6 = vec3(4*40, 5*40, 6*40)
++          #    %7 = %6 + vec3(1*30, 2*30, 3*30)
++          32x3   %6 = fmul %1 (4.000000, 5.000000, 6.000000), %3 (30.000000, 40.000000).yyy
++          32x3   %7 = ffma_weak %0 (1.000000, 2.000000, 3.000000), %3 (30.000000, 40.000000).xxx, %6
++          32     %8 = deref_var &out (function_temp mat2x3)
++          32     %9 = load_const (0x00000000 = 0.000000)
++          32    %10 = deref_array &(*%8)[0] (function_temp vec3)  // &out[0]
++                      @store_deref (%10, %5) (wrmask=xyz, access=none)
++          32    %11 = deref_var &out (function_temp mat2x3)
++          32    %12 = load_const (0x00000001 = 0.000000)
++          32    %13 = deref_array &(*%11)[1] (function_temp vec3)  // &out[1]
++                      @store_deref (%13, %7) (wrmask=xyz, access=none)
++                      return
++                      // succs: b1
++          block b1:
++      }
++   )");
++}
++
++TEST_F(MatrixMultiply, Transpose2x2TimesTranspose2x3)
++{
++   // Same as above, but compute tranpose(b) * transpose(a).
++   // It should generate the same sequence of mulitiplies and adds.
++
++   /*
++       ; Extra arguments for spirv-as --target-env spv1.0
++
++                     OpCapability Shader
++                     OpMemoryModel Logical GLSL450
++                     OpEntryPoint GLCompute %main "main"
++                     OpExecutionMode %main LocalSize 1 1 1
++                     OpName %main "main"
++                     OpName %out "out"
++             %void = OpTypeVoid
++               %fn = OpTypeFunction %void
++            %float = OpTypeFloat 32
++          %v2float = OpTypeVector %float 2
++          %v3float = OpTypeVector %float 3
++           %mat2x2 = OpTypeMatrix %v2float 2
++           %mat2x3 = OpTypeMatrix %v3float 2
++           %mat3x2 = OpTypeMatrix %v2float 3
++      %_ptr_fn_m32 = OpTypePointer Function %mat3x2
++               %f1 = OpConstant %float 1
++               %f2 = OpConstant %float 2
++               %f3 = OpConstant %float 3
++               %f4 = OpConstant %float 4
++               %f5 = OpConstant %float 5
++               %f6 = OpConstant %float 6
++              %f10 = OpConstant %float 10
++              %f20 = OpConstant %float 20
++              %f30 = OpConstant %float 30
++              %f40 = OpConstant %float 40
++             %a_c0 = OpConstantComposite %v3float %f1 %f2 %f3
++             %a_c1 = OpConstantComposite %v3float %f4 %f5 %f6
++                %a = OpConstantComposite %mat2x3 %a_c0 %a_c1
++             %b_c0 = OpConstantComposite %v2float %f10 %f20
++             %b_c1 = OpConstantComposite %v2float %f30 %f40
++                %b = OpConstantComposite %mat2x2 %b_c0 %b_c1
++             %main = OpFunction %void None %fn
++            %entry = OpLabel
++              %out = OpVariable %_ptr_fn_m32 Function
++               %ta = OpTranspose %mat3x2 %a
++               %tb = OpTranspose %mat2x2 %b
++             %prod = OpMatrixTimesMatrix %mat3x2 %tb %ta
++                     OpStore %out %prod
++                     OpReturn
++                     OpFunctionEnd
++    */
++   static const uint32_t words[] = {
++      0x07230203, 0x00010600, 0x00070000, 0x00000020, 0x00000000, 0x00020011,
++      0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x0005000f, 0x00000005,
++      0x00000001, 0x6e69616d, 0x00000000, 0x00060010, 0x00000001, 0x00000011,
++      0x00000001, 0x00000001, 0x00000001, 0x00040005, 0x00000001, 0x6e69616d,
++      0x00000000, 0x00030005, 0x00000002, 0x0074756f, 0x00020013, 0x00000003,
++      0x00030021, 0x00000004, 0x00000003, 0x00030016, 0x00000005, 0x00000020,
++      0x00040017, 0x00000006, 0x00000005, 0x00000002, 0x00040017, 0x00000007,
++      0x00000005, 0x00000003, 0x00040018, 0x00000008, 0x00000006, 0x00000002,
++      0x00040018, 0x00000009, 0x00000007, 0x00000002, 0x00040018, 0x0000000a,
++      0x00000006, 0x00000003, 0x00040020, 0x0000000b, 0x00000007, 0x0000000a,
++      0x0004002b, 0x00000005, 0x0000000c, 0x3f800000, 0x0004002b, 0x00000005,
++      0x0000000d, 0x40000000, 0x0004002b, 0x00000005, 0x0000000e, 0x40400000,
++      0x0004002b, 0x00000005, 0x0000000f, 0x40800000, 0x0004002b, 0x00000005,
++      0x00000010, 0x40a00000, 0x0004002b, 0x00000005, 0x00000011, 0x40c00000,
++      0x0004002b, 0x00000005, 0x00000012, 0x41200000, 0x0004002b, 0x00000005,
++      0x00000013, 0x41a00000, 0x0004002b, 0x00000005, 0x00000014, 0x41f00000,
++      0x0004002b, 0x00000005, 0x00000015, 0x42200000, 0x0006002c, 0x00000007,
++      0x00000016, 0x0000000c, 0x0000000d, 0x0000000e, 0x0006002c, 0x00000007,
++      0x00000017, 0x0000000f, 0x00000010, 0x00000011, 0x0005002c, 0x00000009,
++      0x00000018, 0x00000016, 0x00000017, 0x0005002c, 0x00000006, 0x00000019,
++      0x00000012, 0x00000013, 0x0005002c, 0x00000006, 0x0000001a, 0x00000014,
++      0x00000015, 0x0005002c, 0x00000008, 0x0000001b, 0x00000019, 0x0000001a,
++      0x00050036, 0x00000003, 0x00000001, 0x00000000, 0x00000004, 0x000200f8,
++      0x0000001c, 0x0004003b, 0x0000000b, 0x00000002, 0x00000007, 0x00040054,
++      0x0000000a, 0x0000001d, 0x00000018, 0x00040054, 0x00000008, 0x0000001e,
++      0x0000001b, 0x00050092, 0x0000000a, 0x0000001f, 0x0000001e, 0x0000001d,
++      0x0003003e, 0x00000002, 0x0000001f, 0x000100fd, 0x00010038,
++   };
++
++   get_nir(ARRAY_SIZE(words), words, MESA_SHADER_COMPUTE);
++
++   /*  A = (1 4)   B = (10 30)
++           (2 5)       (20 40)
++           (3 6)
++
++       Transpose(B) = (10 20)   Transpose(A) = (1 2 3)
++                      (30 40)                  (4 5 6)
++
++
++       Transpose(B)*Transpose(A) = ( 10*1+20*4  10*2+20*5 10*3+20*6 )
++                                   ( 30*1+40*4  30*2+40*5 30*3+40*6 )
++       Transpose( Transpose(B)*Transpose(A) )
++                                 = ( 10*1+20*4 30*1+40*4 )
++                                   ( 10*2+20*5 30*2+40*5 )
++                                   ( 10*3+20*6 30*3+40*6 )
++   */
++
++   check_nir_impl(R"(
++      impl main {
++          decl_var  INTERP_MODE_NONE none mat3x2 out
++          block b0:   // preds:
++          32x3   %0 = load_const (0x3f800000, 0x40000000, 0x40400000) = (1.000000, 2.000000, 3.000000)
++          32x3   %1 = load_const (0x40800000, 0x40a00000, 0x40c00000) = (4.000000, 5.000000, 6.000000)
++          32x2   %2 = load_const (0x41200000, 0x41a00000) = (10.000000, 20.000000)
++          32x2   %3 = load_const (0x41f00000, 0x42200000) = (30.000000, 40.000000)
++          # First compute Transpose(Transpose(B)*Transpose(A))
++          #  %5 is its column 0:
++          #     %4 =      vec3(4*20,5*20,6*20)
++          #     %5 = %4 + vec3(1*10,2*10,3*10)
++          32x3   %4 = fmul %1 (4.000000, 5.000000, 6.000000), %2 (10.000000, 20.000000).yyy
++          32x3   %5 = ffma_weak %0 (1.000000, 2.000000, 3.000000), %2 (10.000000, 20.000000).xxx, %4
++          #  %7 is its column 1:
++          #     %6 =      vec3(4*40,5*40,6*40)
++          #     %7 = %4 + vec3(1*30,2*30,3*30)
++          32x3   %6 = fmul %1 (4.000000, 5.000000, 6.000000), %3 (30.000000, 40.000000).yyy
++          32x3   %7 = ffma_weak %0 (1.000000, 2.000000, 3.000000), %3 (30.000000, 40.000000).xxx, %6
++          # Perform the transpose
++          32x2   %8 = vec2 %5.x, %7.x
++          32x2   %9 = vec2 %5.y, %7.y
++          32x2  %10 = vec2 %5.z, %7.z
++          32    %11 = deref_var &out (function_temp mat3x2)
++          32    %12 = load_const (0x00000000 = 0.000000)
++          32    %13 = deref_array &(*%11)[0] (function_temp vec2)  // &out[0]
++                      @store_deref (%13, %8) (wrmask=xy, access=none)
++          32    %14 = deref_var &out (function_temp mat3x2)
++          32    %15 = load_const (0x00000001 = 0.000000)
++          32    %16 = deref_array &(*%14)[1] (function_temp vec2)  // &out[1]
++                      @store_deref (%16, %9) (wrmask=xy, access=none)
++          32    %17 = deref_var &out (function_temp mat3x2)
++          32    %18 = load_const (0x00000002 = 0.000000)
++          32    %19 = deref_array &(*%17)[2] (function_temp vec2)  // &out[2]
++                      @store_deref (%19, %10) (wrmask=xy, access=none)
++                      return
++                      // succs: b1
++          block b1:
++      }
++   )");
++}
++
++} // namespace
+diff -ruN --no-dereference base/mesa/src/compiler/spirv/vtn_alu.c dev/mesa/src/compiler/spirv/vtn_alu.c
+--- base/mesa/src/compiler/spirv/vtn_alu.c	2026-10-11 02:09:06
++++ dev/mesa/src/compiler/spirv/vtn_alu.c	2026-12-23 05:04:14
+@@ -51,6 +51,15 @@
+    struct vtn_ssa_value *src0_transpose = wrap_matrix(b, _src0->transposed);
+    struct vtn_ssa_value *src1_transpose = wrap_matrix(b, _src1->transposed);
+ 
++   const bool transpose_result = src0_transpose && src1_transpose;
++   if (transpose_result) {
++      /* transpose(A) * transpose(B) = transpose(B * A) */
++      src1 = src0_transpose;
++      src0 = src1_transpose;
++      src0_transpose = NULL;
++      src1_transpose = NULL;
++   }
++
+    unsigned src0_rows = glsl_get_vector_elements(src0->type);
+    unsigned src0_columns = glsl_get_matrix_columns(src0->type);
+    unsigned src1_columns = glsl_get_matrix_columns(src1->type);
+@@ -65,16 +74,6 @@
+    struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
+ 
+    dest = wrap_matrix(b, dest);
+-
+-   bool transpose_result = false;
+-   if (src0_transpose && src1_transpose) {
+-      /* transpose(A) * transpose(B) = transpose(B * A) */
+-      src1 = src0_transpose;
+-      src0 = src1_transpose;
+-      src0_transpose = NULL;
+-      src1_transpose = NULL;
+-      transpose_result = true;
+-   }
+ 
+    for (unsigned i = 0; i < src1_columns; i++) {
+       /* dest[i] = sum(src0[j] * src1[i][j] for all j) */
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_lower_simd_width.cpp dev/mesa/src/intel/compiler/brw/brw_lower_simd_width.cpp
+--- base/mesa/src/intel/compiler/brw/brw_lower_simd_width.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_lower_simd_width.cpp	2026-12-23 05:04:13
+@@ -171,21 +171,23 @@
+        tex->sampler_opcode == BRW_SAMPLER_OPCODE_SAMPLE_D_C_PACKED)
+       return devinfo->ver < 20 ? 8 : 16;
+ 
+-   const unsigned max_payload_size =
+-      MAX_SAMPLER_MESSAGE_SIZE *
+-      (reg_unit(devinfo) * 8) /* min SIMD */ *
+-      4 /* dword */;
+-   const unsigned payload_param_size =
+-      brw_type_size_bytes(tex->src[TEX_LOGICAL_SRC_PAYLOAD0].type);
+-   unsigned payload_size =
+-      (tex->sources - TEX_LOGICAL_SRC_PAYLOAD0) *
+-      tex->exec_size *
+-      payload_param_size;
+-
+    unsigned simd_width = tex->exec_size;
+-   while (payload_size > max_payload_size) {
+-      payload_size /= 2;
+-      simd_width /= 2;
++   if (tex->sources > TEX_LOGICAL_SRC_PAYLOAD0) {
++      const unsigned max_payload_size =
++         MAX_SAMPLER_MESSAGE_SIZE *
++         (reg_unit(devinfo) * 8) /* min SIMD */ *
++         4 /* dword */;
++      const unsigned payload_param_size =
++         brw_type_size_bytes(tex->src[TEX_LOGICAL_SRC_PAYLOAD0].type);
++      unsigned payload_size =
++         (tex->sources - TEX_LOGICAL_SRC_PAYLOAD0) *
++         tex->exec_size *
++         payload_param_size;
++
++      while (payload_size > max_payload_size) {
++         payload_size /= 2;
++         simd_width /= 2;
++      }
+    }
+ 
+    const unsigned max_hw_simd = devinfo->ver < 20 ? 16 : 32;
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_nir.c dev/mesa/src/intel/compiler/brw/brw_nir.c
+--- base/mesa/src/intel/compiler/brw/brw_nir.c	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_nir.c	2026-12-23 05:04:14
+@@ -1927,6 +1927,19 @@
+    nir_def_rewrite_uses_after(&intrin->def, pos);
+ }
+ 
++static void
++lower_barycentric_at_sample(nir_builder *b, nir_intrinsic_instr *intrin)
++{
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *sample_id = nir_bcsel(
++      b,
++      nir_test_fs_config_intel(b, 1, INTEL_FS_CONFIG_MULTISAMPLE_FBO),
++      intrin->src[0].ssa, nir_imm_int(b, 0));
++
++   nir_src_rewrite(&intrin->src[0], sample_id);
++}
++
+ static bool
+ lower_msaa_config(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+ {
+@@ -1938,6 +1951,9 @@
+    case nir_intrinsic_load_sample_pos_or_center:
+       lower_sample_pos(b, intrin);
+       return true;
++   case nir_intrinsic_load_barycentric_at_sample:
++      lower_barycentric_at_sample(b, intrin);
++      return true;
+    default:
+       return false;
+    }
+@@ -3827,7 +3843,7 @@
+       OPT(nir_lower_subgroups, &subgroups_options);
+ 
+    if (pt->key->divergent_atomics_flags)
+-      OPT(brw_nir_opt_divergent_atomics, pt->key->divergent_atomics_flags);
++      OPT(brw_nir_opt_divergent_atomics, pt->key->divergent_atomics_flags, false);
+ 
+    /* nir_opt_uniform_subgroup can create some operations (e.g.,
+     * load_subgroup_lt_mask) that need to be lowered again.
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_nir.h dev/mesa/src/intel/compiler/brw/brw_nir.h
+--- base/mesa/src/intel/compiler/brw/brw_nir.h	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_nir.h	2026-12-23 05:04:14
+@@ -526,7 +526,9 @@
+                                                  const struct intel_device_info *devinfo,
+                                                  struct brw_compile_fs_params *params);
+ 
+-bool brw_nir_opt_divergent_atomics(nir_shader *shader, enum brw_divergent_atomics_flags flags);
++bool brw_nir_opt_divergent_atomics(nir_shader *shader,
++                                   enum brw_divergent_atomics_flags flags,
++                                   bool helpers_masked);
+ 
+ bool
+ brw_nir_lower_active_thread_barriers(nir_shader *nir,
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_nir_opt_divergent_atomics.c dev/mesa/src/intel/compiler/brw/brw_nir_opt_divergent_atomics.c
+--- base/mesa/src/intel/compiler/brw/brw_nir_opt_divergent_atomics.c	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_nir_opt_divergent_atomics.c	2026-12-23 05:04:14
+@@ -5,6 +5,7 @@
+ 
+ #include "compiler/nir/nir_builder.h"
+ 
++#include "brw_compiler.h"
+ #include "brw_nir.h"
+ 
+ /**
+@@ -50,6 +51,11 @@
+  *    x = phi(fixed_result, atomic_result)
+  */
+ 
++struct brw_nir_opt_divergent_atomics_state {
++   enum brw_divergent_atomics_flags flags;
++   bool helpers_masked;
++};
++
+ static bool
+ supported_atomic_reduction(nir_atomic_op op)
+ {
+@@ -72,7 +78,8 @@
+ }
+ 
+ static void
+-opt_divergent_atomic_single_message(nir_builder *b, nir_intrinsic_instr *intrin)
++opt_divergent_atomic_single_message(nir_builder *b, nir_intrinsic_instr *intrin,
++                                    struct brw_nir_opt_divergent_atomics_state *state)
+ {
+    bool is_result_used = !nir_def_is_unused(&intrin->def);
+ 
+@@ -86,16 +93,28 @@
+ 
+    b->cursor = nir_after_instr(&intrin->instr);
+ 
++   nir_def *is_active_lane, *first_lane_id;
++   if (state->helpers_masked) {
++      is_active_lane = nir_imm_true(b);
++      first_lane_id = nir_first_invocation(b);
++   } else {
++      static_assert(BRW_SUBGROUP_SIZE == 32, "ballot");
++      is_active_lane = nir_inot(b, nir_is_helper_invocation(b, 1));
++      nir_def *active_lanes = nir_ballot(b, 1, 32, is_active_lane);
++      first_lane_id = nir_imax_imm(b, nir_find_lsb(b, active_lanes), 0);
++   }
++
+    nir_def *lane_id = nir_load_subgroup_invocation(b);
++   nir_def *first_lane_addr = nir_read_invocation(b, addr, first_lane_id);
++   nir_def *equals_first = nir_ball_iequal(b, first_lane_addr, addr);
++   nir_def *fusing_cond = nir_iand(b, equals_first, is_active_lane);
++   nir_def *should_do_atomic =
++      nir_iand(b,
++               nir_ior(b,
++                       nir_ieq(b, first_lane_id, lane_id),
++                       nir_inot(b, equals_first)),
++               is_active_lane);
+ 
+-   nir_def *first_lane_id = nir_read_first_invocation(b, lane_id);
+-   nir_def *first_lane_addr = nir_read_first_invocation(b, addr);
+-   nir_def *is_first_lane = nir_ieq(b, lane_id, first_lane_id);
+-   nir_def *fusing_cond = nir_ball_iequal(b, first_lane_addr, addr);
+-   nir_def *should_do_atomic = nir_ior(b,
+-                                       is_first_lane,
+-                                       nir_inot(b, fusing_cond));
+-
+    nir_def *undef_phi_value = nir_undef(b, 1, intrin->def.bit_size);
+ 
+    nir_def *fused_data, *reduction;
+@@ -119,6 +138,11 @@
+       atomic_clone = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intrin->instr));
+       nir_instr_insert(b->cursor, &atomic_clone->instr);
+       nir_src_rewrite(nir_get_io_data_src(atomic_clone), atomic_data);
++      /* Force helpers enabled so the final SEND does not use a flag register, this gives
++       * the backend an opportunity to convert the enclosing IF statement to predication.
++       */
++      nir_intrinsic_set_access(atomic_clone,
++                               nir_intrinsic_access(atomic_clone) | ACCESS_INCLUDE_HELPERS);
+    }
+    nir_pop_if(b, NULL);
+ 
+@@ -144,25 +168,27 @@
+ static bool
+ opt_divergent_atomic_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
+ {
+-   enum brw_divergent_atomics_flags flags =
+-      *((enum brw_divergent_atomics_flags *)cb_data);
++   struct brw_nir_opt_divergent_atomics_state *state =
++      (struct brw_nir_opt_divergent_atomics_state *) cb_data;
+ 
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_shared_atomic:
+    case nir_intrinsic_global_atomic:
+-      if (flags & BRW_OPT_DIVERGENT_ATOMICS_BUFFER)
++      if (state->flags & BRW_OPT_DIVERGENT_ATOMICS_BUFFER)
+          break;
+       return false;
+    case nir_intrinsic_image_atomic:
+    case nir_intrinsic_bindless_image_atomic:
+-      if (flags & BRW_OPT_DIVERGENT_ATOMICS_IMAGE)
++      if (state->flags & BRW_OPT_DIVERGENT_ATOMICS_IMAGE)
+          break;
+       return false;
+    default:
+       return false;
+    }
+ 
++   nir_metadata_require(b->impl, nir_metadata_block_index | nir_metadata_divergence);
++
+    /* The address/offset should be non-uniform */
+    if (!nir_src_is_divergent(nir_get_io_offset_src(intrin)))
+       return false;
+@@ -174,7 +200,7 @@
+    if ((atomic_op == nir_atomic_op_iadd) ||
+        (nir_def_is_unused(&intrin->def) && supported_atomic_reduction(atomic_op)))
+    {
+-      opt_divergent_atomic_single_message(b, intrin);
++      opt_divergent_atomic_single_message(b, intrin, state);
+       return true;
+    }
+ 
+@@ -182,12 +208,14 @@
+ }
+ 
+ bool brw_nir_opt_divergent_atomics(nir_shader *shader,
+-                                   enum brw_divergent_atomics_flags flags)
++                                   enum brw_divergent_atomics_flags flags,
++                                   bool helpers_masked)
+ {
+-   nir_foreach_function_impl(impl, shader) {
+-      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_divergence);
+-   }
+-
++   struct brw_nir_opt_divergent_atomics_state state = {
++      .flags = flags,
++      .helpers_masked = helpers_masked ||
++                        shader->info.stage != MESA_SHADER_FRAGMENT,
++   };
+    return nir_shader_intrinsics_pass(shader, opt_divergent_atomic_instr,
+-                                     nir_metadata_none, &flags);
++                                     nir_metadata_none, &state);
+ }
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_opt.cpp dev/mesa/src/intel/compiler/brw/brw_opt.cpp
+--- base/mesa/src/intel/compiler/brw/brw_opt.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_opt.cpp	2026-12-23 05:04:14
+@@ -564,22 +564,10 @@
+ brw_opt_remove_extra_rounding_modes(brw_shader &s)
+ {
+    bool progress = false;
+-   unsigned execution_mode = s.nir->info.float_controls_execution_mode;
+ 
+-   brw_rnd_mode base_mode = BRW_RND_MODE_UNSPECIFIED;
+-   if ((FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16 |
+-        FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
+-        FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP64) &
+-       execution_mode)
+-      base_mode = BRW_RND_MODE_RTNE;
+-   if ((FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16 |
+-        FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 |
+-        FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP64) &
+-       execution_mode)
+-      base_mode = BRW_RND_MODE_RTZ;
+-
+    foreach_block (block, s.cfg) {
+-      brw_rnd_mode prev_mode = base_mode;
++      /* A predecessor may have changed the rounding mode. */
++      brw_rnd_mode prev_mode = BRW_RND_MODE_UNSPECIFIED;
+ 
+       foreach_inst_in_block_safe (brw_inst, inst, block) {
+          if (inst->opcode == SHADER_OPCODE_RND_MODE) {
+@@ -590,6 +578,12 @@
+                progress = true;
+             } else {
+                prev_mode = mode;
++            }
++         } else if (inst->opcode == SHADER_OPCODE_FLOAT_CONTROL_MODE) {
++            assert(inst->src[0].file == IMM && inst->src[1].file == IMM);
++            if ((inst->src[1].ud & BRW_CR0_RND_MODE_MASK) == BRW_CR0_RND_MODE_MASK) {
++               prev_mode = (brw_rnd_mode) ((inst->src[0].ud & BRW_CR0_RND_MODE_MASK) >>
++                                           BRW_CR0_RND_MODE_SHIFT);
+             }
+          }
+       }
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_opt_combine_constants.cpp dev/mesa/src/intel/compiler/brw/brw_opt_combine_constants.cpp
+--- base/mesa/src/intel/compiler/brw/brw_opt_combine_constants.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_opt_combine_constants.cpp	2026-12-23 05:04:13
+@@ -982,7 +982,8 @@
+ 
+    case BRW_OPCODE_CSEL:
+       /* While MAD can mix F and HF sources on some platforms, CSEL cannot. */
+-      return devinfo->ver >= 12 && inst->src[0].type != BRW_TYPE_F;
++      return devinfo->ver >= 12 && src_idx != 1 &&
++             inst->src[0].type != BRW_TYPE_F;
+ 
+    case BRW_OPCODE_MAD:
+       switch (devinfo->verx10) {
+@@ -1055,15 +1056,17 @@
+    }
+    case BRW_TYPE_D:
+    case BRW_TYPE_UD: {
+-      /* ADD3, CSEL, and MAD can mix signed and unsiged types. Only BFE
+-       * cannot. BFN only supports unsigned types.
++      /* ADD3 and MAD can mix signed and unsiged types. Only BFE cannot. BFN
++       * only supports unsigned types.
+        */
+       if (inst->src[src_idx].type == BRW_TYPE_D ||
+           (inst->opcode != BRW_OPCODE_BFE &&
+            inst->opcode != BRW_OPCODE_BFN)) {
+          int16_t w;
+          if (representable_as_w(inst->src[src_idx].d, &w)) {
+-            inst->src[src_idx] = brw_imm_w(w);
++            /* CSEL cannot mix type sizes, so use D. */
++            inst->src[src_idx] = inst->opcode == BRW_OPCODE_CSEL ?
++               brw_imm_d(w) : brw_imm_w(w);
+             can_promote = true;
+             break;
+          }
+@@ -1078,7 +1081,9 @@
+           inst->opcode != BRW_OPCODE_BFE) {
+          uint16_t uw;
+          if (representable_as_uw(inst->src[src_idx].ud, &uw)) {
+-            inst->src[src_idx] = brw_imm_uw(uw);
++            /* CSEL cannot mix type sizes, so use UD. */
++            inst->src[src_idx] = inst->opcode == BRW_OPCODE_CSEL ?
++               brw_imm_ud(uw) : brw_imm_uw(uw);
+             can_promote = true;
+             break;
+          }
+@@ -1108,8 +1113,8 @@
+ 
+    unsigned box_idx = box_instruction(table, const_ctx, inst, ip);
+ 
+-   v->value.u64 = inst->src[i].d64;
+    v->bit_size = brw_type_size_bits(inst->src[i].type);
++   v->value = nir_const_value_for_raw_uint(inst->src[i].d64, v->bit_size);
+    v->instr_index = box_idx;
+    v->src = i;
+    v->allow_one_constant = allow_one_constant;
+@@ -1635,7 +1640,7 @@
+             assert(reg->d == table.imm[i].d);
+             break;
+          case BRW_TYPE_W:
+-            assert(abs((int16_t) (reg->d & 0xffff)) == table.imm[i].w);
++            assert(abs((int16_t) (reg->d & 0xffff)) == abs(table.imm[i].w));
+             break;
+          case BRW_TYPE_UW:
+             assert(!link->negate);
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_opt_copy_propagation.cpp dev/mesa/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
+--- base/mesa/src/intel/compiler/brw/brw_opt_copy_propagation.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_opt_copy_propagation.cpp	2026-12-23 05:04:13
+@@ -1217,22 +1217,11 @@
+    case BRW_OPCODE_CSEL:
+       assert(inst->conditional_mod != BRW_CONDITIONAL_NONE);
+ 
+-      if (arg == 0 &&
+-          inst->src[1].file != IMM &&
+-          (!brw_type_is_float(inst->src[1].type) ||
+-           inst->conditional_mod == BRW_CONDITIONAL_NZ ||
+-           inst->conditional_mod == BRW_CONDITIONAL_Z)) {
+-         /* Only EQ and NE are commutative due to NaN issues. */
+-         inst->src[0] = inst->src[1];
+-         inst->src[1] = val;
+-         inst->conditional_mod = brw_negate_cmod(inst->conditional_mod);
+-      } else {
+-         /* While CSEL is a 3-source instruction, the last source should never
+-          * be a constant.  We'll support that, but should it ever happen, we
+-          * should add support to the constant folding pass.
+-          */
+-         inst->src[arg] = val;
+-      }
++      /* While CSEL is a 3-source instruction, the last source should never be
++       * a constant.  We'll support that, but should it ever happen, we should
++       * add support to the constant folding pass.
++       */
++      inst->src[arg] = val;
+ 
+       progress = true;
+       break;
+@@ -1349,7 +1338,7 @@
+ }
+ 
+ static void
+-commute_immediates(brw_inst *inst)
++commute_immediates(const struct intel_device_info *devinfo, brw_inst *inst)
+ {
+    /* ADD3 can have the immediate as src0 or src2. Using one or the other
+     * consistently makes assembly dumps more readable, so we arbitrarily
+@@ -1388,6 +1377,17 @@
+          swap_srcs(inst, 1, 2);
+    }
+ 
++   if (inst->opcode == BRW_OPCODE_CSEL) {
++      if (inst->src[1].file == IMM && inst->src[0].file != IMM &&
++          (!brw_type_is_float(inst->src[1].type) ||
++           inst->conditional_mod == BRW_CONDITIONAL_NZ ||
++           inst->conditional_mod == BRW_CONDITIONAL_Z)) {
++         /* Only EQ and NE are commutative due to NaN issues. */
++         swap_srcs(inst, 0, 1);
++         inst->conditional_mod = brw_negate_cmod(inst->conditional_mod);
++      }
++   }
++
+    /* If only one of the sources of a 2-source, commutative instruction (e.g.,
+     * AND) is immediate, it must be src1. If both are immediate, opt_algebraic
+     * should fold it away.
+@@ -1441,7 +1441,7 @@
+       }
+ 
+       if (constant_progress) {
+-         commute_immediates(inst);
++         commute_immediates(s.devinfo, inst);
+          brw_opt_constant_fold_instruction(s, inst);
+          progress = true;
+       }
+@@ -1974,7 +1974,7 @@
+       }
+ 
+       if (constant_progress) {
+-         commute_immediates(inst);
++         commute_immediates(s.devinfo, inst);
+          brw_opt_constant_fold_instruction(s, inst);
+       }
+    }
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_opt_cse.cpp dev/mesa/src/intel/compiler/brw/brw_opt_cse.cpp
+--- base/mesa/src/intel/compiler/brw/brw_opt_cse.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_opt_cse.cpp	2026-12-23 05:04:14
+@@ -236,6 +236,7 @@
+           a->coord_components == b->coord_components &&
+           a->components == b->components &&
+           a->flags == b->flags &&
++          a->surface_index == b->surface_index &&
+           a->alignment == b->alignment &&
+           a->address_offset == b->address_offset;
+ }
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_opt_mac.cpp dev/mesa/src/intel/compiler/brw/brw_opt_mac.cpp
+--- base/mesa/src/intel/compiler/brw/brw_opt_mac.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_opt_mac.cpp	2026-12-23 05:04:13
+@@ -253,6 +253,12 @@
+    *abs_count = 0;
+    *negate_count = 0;
+ 
++   /* Modifiers on a saturated result cannot be moved to the producer's
++    * sources, where they would apply before saturation.
++    */
++   if (inst->saturate && (reg.abs || reg.negate))
++      return false;
++
+    if (reg.negate) {
+       switch (inst->opcode) {
+       case BRW_OPCODE_MOV:
+@@ -416,6 +422,11 @@
+          if (inst->exec_size != src_inst->exec_size)
+             continue;
+ 
++         /* Accumulator accesses cannot preserve arbitrary source regions. */
++         if (!inst->src[i].is_contiguous() ||
++             inst->src[i].offset != src_inst->dst.offset)
++            continue;
++
+          /* If the instruction can be modified, its result type either already
+           * is or will be modified to be a float type.
+           */
+@@ -719,6 +730,21 @@
+             continue;
+          }
+ 
++         /* 3-source instructions prior to Gfx12 can only use implicit
++          * accumulator writes. If src_inst cannot write to the accumulator
++          * this instruction wants to read, the transformation is not
++          * possible.
++          */
++         if (src_inst->is_3src(s.compiler) && s.devinfo->ver <= 11) {
++            unsigned implicit_bits =
++               brw_implicit_accumulator_bits(src_inst->exec_size,
++                                             src_inst->group,
++                                             src_inst->dst.type);
++
++            if ((acc_to_write & implicit_bits) != implicit_bits)
++               continue;
++         }
++
+          if (!accumulator_access_between(s, src_inst, inst, acc_to_write)) {
+             flags[nr] = true;
+          }
+@@ -1063,12 +1089,13 @@
+       path *p = &all_paths[i];
+ 
+       while (p && p->num_paths == 0) {
+-         if (p->next != nullptr && !p->next->replace_destination) {
+-            p = p->remove();
+-         } else if (p->next == nullptr && p->replace_destination) {
+-            /* This can occur if the user of this result selected a different
+-             * source instruction as the best path.
+-             */
++         /* The head must keep its VGRF dest for consumers outside this path. */
++         if (p->replace_destination) {
++            p->replace_destination = false;
++            p->num_replacements--;
++         }
++
++         if (p->next == nullptr || !p->next->replace_destination) {
+             p = p->remove();
+          } else {
+             break;
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_reg.h dev/mesa/src/intel/compiler/brw/brw_reg.h
+--- base/mesa/src/intel/compiler/brw/brw_reg.h	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_reg.h	2026-12-23 05:04:13
+@@ -1477,6 +1477,15 @@
+    if (r.file == VGRF) {
+       return r.nr == s.nr &&
+              !(r.offset + dr <= s.offset || s.offset + ds <= r.offset);
++   } else if (r.is_accumulator() || s.is_accumulator()) {
++      /* Prevent false positives with other ARFs. */
++      if (!r.is_accumulator() || !s.is_accumulator())
++         return false;
++
++      unsigned r_base = ((r.nr - BRW_ARF_ACCUMULATOR) * REG_SIZE) + r.subnr;
++      unsigned s_base = ((s.nr - BRW_ARF_ACCUMULATOR) * REG_SIZE) + s.subnr;
++
++      return !(r_base + dr <= s_base || s_base + ds <= r_base);
+    } else {
+       return !(reg_offset(r) + dr <= reg_offset(s) ||
+                reg_offset(s) + ds <= reg_offset(r));
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_schedule_instructions.cpp dev/mesa/src/intel/compiler/brw/brw_schedule_instructions.cpp
+--- base/mesa/src/intel/compiler/brw/brw_schedule_instructions.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_schedule_instructions.cpp	2026-12-23 05:04:14
+@@ -770,7 +770,7 @@
+ 
+       this->hw_liveout = linear_alloc_array(lin_ctx, BITSET_WORD *, block_count);
+       for (int i = 0; i < block_count; i++)
+-         this->hw_liveout[i] = BITSET_LINEAR_ZALLOC(lin_ctx, grf_count);
++         this->hw_liveout[i] = BITSET_LINEAR_ZALLOC(lin_ctx, hw_reg_count);
+ 
+       setup_liveness(s->cfg);
+ 
+@@ -1332,7 +1332,12 @@
+     * GRF registers.
+     */
+    schedule_node *last_conditional_mod[16] = {};
+-   schedule_node *last_accumulator_write = NULL;
++
++   /* In "big GRF" mode, Xe3 has 8 SIMD16 accumulators. Xe, Xe2, and Xe3 in
++    * normal mode have 4 accumulators. Gfx9/11/12 have 2 accumulators.
++    */
++   schedule_node *last_accumulator_write[16] = {};
++
+    /* Fixed HW registers are assumed to be separate from the virtual
+     * GRFs, so they can be tracked separately.  We don't really write
+     * to fixed GRFs much, so don't bother tracking them on a more
+@@ -1438,7 +1443,12 @@
+                add_dep(last_fixed_grf_write, n);
+             }
+          } else if (inst->src[i].is_accumulator()) {
+-            add_dep(last_accumulator_write, n);
++            unsigned acc_bits =
++               brw_explicit_accumulator_bits(inst->exec_size, inst->src[i]);
++
++            u_foreach_bit(j, acc_bits) {
++               add_dep(last_accumulator_write[j], n);
++            }
+          } else if (inst->src[i].is_address()) {
+             if (post_reg_alloc) {
+                const unsigned read = inst->size_read(s->devinfo, i);
+@@ -1460,7 +1470,13 @@
+       }
+ 
+       if (inst->reads_accumulator_implicitly()) {
+-         add_dep(last_accumulator_write, n);
++         unsigned acc_bits =
++            brw_implicit_accumulator_bits(inst->exec_size, inst->group,
++                                          get_exec_type(inst));
++
++         u_foreach_bit(j, acc_bits) {
++            add_dep(last_accumulator_write[j], n);
++         }
+       }
+ 
+       /* write-after-write deps. */
+@@ -1483,8 +1499,13 @@
+             last_fixed_grf_write = n;
+          }
+       } else if (inst->dst.is_accumulator()) {
+-         add_dep(last_accumulator_write, n);
+-         last_accumulator_write = n;
++         unsigned acc_bits =
++            brw_explicit_accumulator_bits(inst->exec_size, inst->dst);
++
++         u_foreach_bit(i, acc_bits) {
++            add_dep(last_accumulator_write[i], n);
++            last_accumulator_write[i] = n;
++         }
+       } else if (inst->dst.is_address()) {
+          if (post_reg_alloc) {
+             for (unsigned byte = 0; byte < inst->size_written; byte += 2) {
+@@ -1509,8 +1530,14 @@
+ 
+       if (inst->writes_accumulator_implicitly(s->devinfo) &&
+           !inst->dst.is_accumulator()) {
+-         add_dep(last_accumulator_write, n);
+-         last_accumulator_write = n;
++         unsigned acc_bits =
++            brw_implicit_accumulator_bits(inst->exec_size, inst->group,
++                                          get_exec_type(inst));
++
++         u_foreach_bit(i, acc_bits) {
++            add_dep(last_accumulator_write[i], n);
++            last_accumulator_write[i] = n;
++         }
+       }
+ 
+       if (post_reg_alloc && inst->uses_address_register_implicitly()) {
+@@ -1525,7 +1552,7 @@
+ 
+    /* bottom-to-top dependencies: WAR */
+    memset(last_conditional_mod, 0, sizeof(last_conditional_mod));
+-   last_accumulator_write = NULL;
++   memset(last_accumulator_write, 0, sizeof(last_accumulator_write));
+    last_fixed_grf_write = NULL;
+    memset(last_address_write, 0, sizeof(last_address_write));
+ 
+@@ -1547,7 +1574,12 @@
+                add_dep(n, last_fixed_grf_write, 0);
+             }
+          } else if (inst->src[i].is_accumulator()) {
+-            add_dep(n, last_accumulator_write, 0);
++            unsigned acc_bits =
++               brw_explicit_accumulator_bits(inst->exec_size, inst->src[i]);
++
++            u_foreach_bit(j, acc_bits) {
++               add_dep(n, last_accumulator_write[j], 0);
++            }
+          } else if (inst->src[i].is_address()) {
+             if (post_reg_alloc) {
+                const unsigned read = inst->size_read(s->devinfo, i);
+@@ -1570,7 +1602,13 @@
+       }
+ 
+       if (inst->reads_accumulator_implicitly()) {
+-         add_dep(n, last_accumulator_write);
++         unsigned acc_bits =
++            brw_implicit_accumulator_bits(inst->exec_size, inst->group,
++                                          get_exec_type(inst));
++
++         u_foreach_bit(i, acc_bits) {
++            add_dep(n, last_accumulator_write[i]);
++         }
+       }
+ 
+       if (post_reg_alloc && inst->uses_address_register_implicitly()) {
+@@ -1593,7 +1631,12 @@
+             last_fixed_grf_write = n;
+          }
+       } else if (inst->dst.is_accumulator()) {
+-         last_accumulator_write = n;
++         unsigned acc_bits =
++            brw_explicit_accumulator_bits(inst->exec_size, inst->dst);
++
++         u_foreach_bit(i, acc_bits) {
++            last_accumulator_write[i] = n;
++         }
+       } else if (inst->dst.is_address()) {
+          if (post_reg_alloc) {
+             for (unsigned byte = 0; byte < inst->size_written; byte += 2)
+@@ -1613,7 +1656,13 @@
+       }
+ 
+       if (inst->writes_accumulator_implicitly(s->devinfo)) {
+-         last_accumulator_write = n;
++         unsigned acc_bits =
++            brw_implicit_accumulator_bits(inst->exec_size, inst->group,
++                                          get_exec_type(inst));
++
++         u_foreach_bit(i, acc_bits) {
++            last_accumulator_write[i] = n;
++         }
+       }
+    }
+ 
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/brw_to_binary.cpp dev/mesa/src/intel/compiler/brw/brw_to_binary.cpp
+--- base/mesa/src/intel/compiler/brw/brw_to_binary.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/brw_to_binary.cpp	2026-12-23 05:04:14
+@@ -285,6 +285,7 @@
+ 
+    if (o.indirect) {
+       o.region = gen_region_from_reg(r);
++      o.subnr = phys_subnr(devinfo, r);
+       o.addr_imm = r.indirect_offset;
+    } else {
+       if (r.file == IMM) {
+diff -ruN --no-dereference base/mesa/src/intel/compiler/brw/test_opt_mac.cpp dev/mesa/src/intel/compiler/brw/test_opt_mac.cpp
+--- base/mesa/src/intel/compiler/brw/test_opt_mac.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/brw/test_opt_mac.cpp	2026-12-23 05:04:13
+@@ -8,6 +8,62 @@
+ 
+ class mac_test : public brw_shader_pass_test {};
+ 
++TEST_F(mac_test, path_output_remains_defined)
++{
++   for (unsigned verx10 : {90u, 125u}) {
++      SCOPED_TRACE(verx10);
++      set_gfx_verx10(verx10);
++      brw_builder bld = make_shader(MESA_SHADER_COMPUTE, 16);
++      brw_reg first = vgrf(bld, BRW_TYPE_F);
++      brw_reg shared = vgrf(bld, BRW_TYPE_F);
++      brw_reg inner = vgrf(bld, BRW_TYPE_F);
++      brw_reg head = vgrf(bld, BRW_TYPE_F);
++      brw_reg other0 = vgrf(bld, BRW_TYPE_F);
++      brw_reg other1 = vgrf(bld, BRW_TYPE_F);
++      brw_reg other2 = vgrf(bld, BRW_TYPE_F);
++      brw_reg other3 = vgrf(bld, BRW_TYPE_F);
++      brw_reg result = vgrf(bld, BRW_TYPE_F);
++
++      bld.MOV(first, brw_imm_f(1.0));
++      bld.ADD(shared, first, brw_imm_f(1.0));
++      bld.ADD(inner, shared, brw_imm_f(1.0));
++      bld.MOV(other0, brw_imm_f(2.0));
++      bld.ADD(other1, other0, brw_imm_f(1.0));
++      bld.ADD(other2, other1, brw_imm_f(1.0));
++      bld.ADD(other3, other2, brw_imm_f(1.0));
++      bld.ADD(head, inner, shared);
++      bld.MUL(result, component(other3, 0), head);
++
++      EXPECT_PROGRESS(brw_opt_mac, bld);
++
++      /* Find the MUL and verify it survived the pass. */
++      brw_inst *mul = nullptr;
++      foreach_block_and_inst(block, brw_inst, inst, bld.shader->cfg) {
++         if (inst->opcode == BRW_OPCODE_MUL &&
++             inst->dst.file == result.file && inst->dst.nr == result.nr) {
++            ASSERT_EQ(nullptr, mul);
++            mul = inst;
++         }
++      }
++      ASSERT_NE(nullptr, mul);
++
++      /* Verify that each MUL source has a preceding definition. */
++      for (unsigned i = 0; i < mul->sources; i++) {
++         bool defined = false;
++         foreach_inst_in_block(brw_inst, inst, mul->block) {
++            if (inst == mul)
++               break;
++
++            if (inst->dst.file == mul->src[i].file &&
++                inst->dst.nr == mul->src[i].nr) {
++               defined = true;
++            }
++         }
++         EXPECT_TRUE(defined) << "MUL source " << i;
++      }
++   }
++}
++
+ TEST_F(mac_test, interleave)
+ {
+    brw_builder bld = make_shader(MESA_SHADER_FRAGMENT, 16);
+@@ -161,6 +217,57 @@
+    inst->src[1] = acc0;
+ 
+    EXPECT_SHADERS_MATCH(bld, exp);
++}
++
++TEST_F(mac_test, negated_saturated_addend)
++{
++   set_gfx_platform("dg2");
++
++   brw_builder bld = make_shader(MESA_SHADER_FRAGMENT, 16);
++   brw_builder exp = make_shader(MESA_SHADER_FRAGMENT, 16);
++
++   brw_reg src0 = vgrf(bld, exp, BRW_TYPE_F);
++   brw_reg src1 = vgrf(bld, exp, BRW_TYPE_F);
++   brw_reg tmp = vgrf(bld, exp, BRW_TYPE_F);
++   brw_reg dst = vgrf(bld, exp, BRW_TYPE_F);
++   brw_reg acc0 = retype(brw_acc_reg(8 * reg_unit(devinfo)), BRW_TYPE_F);
++
++   bld.BFREV(retype(src0, BRW_TYPE_UD), brw_imm_ud(1));
++   bld.BFREV(retype(src1, BRW_TYPE_UD), brw_imm_ud(2));
++   bld.MUL(tmp, src0, src1)->saturate = true;
++   bld.MAD(dst, negate(tmp), src0, src1);
++
++   EXPECT_PROGRESS(brw_opt_mac, bld);
++
++   /* Keep the negation on MAD: -sat(x * y) is not sat(-x * y). */
++   exp.BFREV(retype(src0, BRW_TYPE_UD), brw_imm_ud(1));
++   exp.BFREV(retype(src1, BRW_TYPE_UD), brw_imm_ud(2));
++   exp.MUL(acc0, src0, src1)->saturate = true;
++   brw_inst *inst = exp.MAD(dst, negate(tmp), src0, src1);
++   inst->src[0] = negate(acc0);
++
++   EXPECT_SHADERS_MATCH(bld, exp);
++}
++
++TEST_F(mac_test, broadcast_addend)
++{
++   set_gfx_platform("dg2");
++
++   brw_builder bld = make_shader(MESA_SHADER_FRAGMENT, 16);
++
++   brw_reg src0 = vgrf(bld, BRW_TYPE_F);
++   brw_reg src1 = vgrf(bld, BRW_TYPE_F);
++   brw_reg tmp = vgrf(bld, BRW_TYPE_F);
++   brw_reg dst = vgrf(bld, BRW_TYPE_F);
++
++   bld.BFREV(retype(src0, BRW_TYPE_UD), brw_imm_ud(1));
++   bld.BFREV(retype(src1, BRW_TYPE_UD), brw_imm_ud(2));
++   bld.MUL(tmp, src0, src1);
++
++   /* MAC would read each channel product instead of broadcasting channel 0. */
++   bld.MAD(dst, component(tmp, 0), src0, src1);
++
++   EXPECT_NO_PROGRESS(brw_opt_mac, bld);
+ }
+ 
+ TEST_F(mac_test, chain2)
+diff -ruN --no-dereference base/mesa/src/intel/compiler/gen/gen_compact.cpp dev/mesa/src/intel/compiler/gen/gen_compact.cpp
+--- base/mesa/src/intel/compiler/gen/gen_compact.cpp	2026-10-11 02:09:06
++++ dev/mesa/src/intel/compiler/gen/gen_compact.cpp	2026-12-23 05:04:13
+@@ -1987,6 +1987,13 @@
+    void
+    precompact()
+    {
++      /* The following reads and modifies fields specific to the one-
++       * and two-source instruction layout.
++       */
++      if (desc->format != GEN_FORMAT_BASIC_ONE_SRC &&
++          desc->format != GEN_FORMAT_BASIC_TWO_SRC)
++         return;
++
+       /* In XeHP the compaction tables removed the entries for source regions
+        * <8;8,1> giving preference to <1;1,0> as the way to indicate
+        * sequential elements, so convert to those before compacting.
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/anv_allocator.c dev/mesa/src/intel/vulkan/anv_allocator.c
+--- base/mesa/src/intel/vulkan/anv_allocator.c	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/anv_allocator.c	2026-12-23 05:04:14
+@@ -1552,7 +1552,7 @@
+ {
+    if (bo->offset != 0 && !(bo->alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS)) {
+       assert(bo->vma_heap != NULL);
+-      anv_vma_free(device, bo->vma_heap, bo->offset, bo->size);
++      anv_vma_free(device, bo->vma_heap, bo->offset, bo->actual_size);
+    }
+    bo->vma_heap = NULL;
+ }
+@@ -1622,13 +1622,13 @@
+     * Only available on ICL+.
+     */
+    if (anv_device_has_perf_improvement_with_2mb_pages(device) &&
+-       (bo->size >= 1 * 1024 * 1024) && !is_small_heap)
++       (bo->actual_size >= 1 * 1024 * 1024) && !is_small_heap)
+       align = MAX2(2 * 1024 * 1024, align);
+ 
+    if (alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS) {
+       bo->offset = intel_canonical_address(explicit_address);
+    } else {
+-      bo->offset = anv_vma_alloc(device, bo->size, align, alloc_flags,
++      bo->offset = anv_vma_alloc(device, bo->actual_size, align, alloc_flags,
+                                  explicit_address, &bo->vma_heap);
+       if (bo->offset == 0) {
+          anv_bo_unmap_close(device, bo);
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/anv_cmd_buffer.c dev/mesa/src/intel/vulkan/anv_cmd_buffer.c
+--- base/mesa/src/intel/vulkan/anv_cmd_buffer.c	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/anv_cmd_buffer.c	2026-12-23 05:04:13
+@@ -413,6 +413,7 @@
+ {
+    clear_pending_query_bits(&cmd_buffer->state.queries.clear_bits, flushed_bits);
+    clear_pending_query_bits(&cmd_buffer->state.queries.buffer_write_bits, flushed_bits);
++   clear_pending_query_bits(&cmd_buffer->state.queries.copy_bits, flushed_bits);
+ }
+ 
+ static bool
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/anv_nir.h dev/mesa/src/intel/vulkan/anv_nir.h
+--- base/mesa/src/intel/vulkan/anv_nir.h	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/anv_nir.h	2026-12-23 05:04:13
+@@ -49,18 +49,13 @@
+                             nir_imm_int(b, 0),                          \
+                             .base = anv_drv_const_offset(field),        \
+                             .range = components * anv_drv_const_size(field))
+-/* Use ACCESS_NON_UNIFORM for indexed values since load_push_constant requires
+- * that the offset source is dynamically uniform in the subgroup which we
+- * cannot guarantee.
+- */
+ #define anv_load_driver_uniform_indexed(b, components, field, idx)      \
+    nir_load_push_data_intel(b, components,                              \
+                             anv_drv_const_size(field[0]) * 8,           \
+                             nir_imul_imm(b, idx,                        \
+                                          anv_drv_const_size(field[0])), \
+                             .base = anv_drv_const_offset(field),        \
+-                            .range = anv_drv_const_size(field),         \
+-                            .access = ACCESS_NON_UNIFORM)
++                            .range = anv_drv_const_size(field))
+ 
+ /* This map is represent a mapping where the key is the NIR
+  * nir_intrinsic_resource_intel::block index. It allows mapping bindless UBOs
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/anv_private.h dev/mesa/src/intel/vulkan/anv_private.h
+--- base/mesa/src/intel/vulkan/anv_private.h	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/anv_private.h	2026-12-23 05:04:13
+@@ -4942,6 +4942,13 @@
+        * the command streamer or a shader.
+        */
+       enum anv_pipe_bits                        clear_bits;
++
++      /**
++       * Tracks query pool copy synchronization bits that will need to be
++       * flushed before doing work in vkCmdQueryReset. If a copy operation is
++       * in flight, we need for it complete before resetting the query pool.
++       */
++      enum anv_pipe_bits                        copy_bits;
+    } queries;
+ 
+    /**
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/genX_cmd_buffer.c dev/mesa/src/intel/vulkan/genX_cmd_buffer.c
+--- base/mesa/src/intel/vulkan/genX_cmd_buffer.c	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/genX_cmd_buffer.c	2026-12-23 05:05:58
+@@ -3666,7 +3666,10 @@
+                         anv_address_physical(set->desc_sampler_addr) -
+                         anv_physical_device_get_dynamic_state_pool_va(cmd_buffer->device->physical)->addr);
+          }
+-         for (uint32_t j = 0; j < set->layout->vk.dynamic_descriptor_count; j++) {
++         for (uint32_t j = 0;
++              j < set->layout->vk.dynamic_descriptor_count &&
++              (dyn_set_offset + j) < ARRAY_SIZE(push->legacy.dynamic_offsets);
++              j++) {
+             UPDATE_PUSH(push->legacy.dynamic_offsets[dyn_set_offset + j],
+                         bind_state->dynamic_offsets[i].offsets[j]);
+          }
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/genX_cmd_draw.c dev/mesa/src/intel/vulkan/genX_cmd_draw.c
+--- base/mesa/src/intel/vulkan/genX_cmd_draw.c	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/genX_cmd_draw.c	2026-12-23 05:04:15
+@@ -973,7 +973,8 @@
+       }
+    }
+ 
+-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
++   if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
++       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
+        (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_PS))
+       cmd_buffer_maybe_flush_rt_writes(cmd_buffer, gfx, dyn);
+ 
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/genX_gfx_state.c dev/mesa/src/intel/vulkan/genX_gfx_state.c
+--- base/mesa/src/intel/vulkan/genX_gfx_state.c	2026-12-23 04:59:49
++++ dev/mesa/src/intel/vulkan/genX_gfx_state.c	2026-12-23 05:05:46
+@@ -2448,16 +2448,11 @@
+       update_ps_extra_wm(hw_state, gfx, device);
+    }
+ 
+-   if (gdirty &
+-#if GFX_VERx10 >= 125
+-       ANV_CMD_DIRTY_PS
+-#else
+-       (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE)
+-#endif
+-      )
++   if (gdirty & (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE))
+       update_ps_extra_has_uav(hw_state, gfx);
+ 
+    if ((gdirty & ANV_CMD_DIRTY_PS) ||
++       BITSET_TEST(ddirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
+        BITSET_TEST(ddirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE))
+       update_ps_extra_kills_pixel(hw_state, dyn, gfx);
+ 
+@@ -2556,6 +2551,7 @@
+ #if GFX_VER == 9
+        /* For the PMA fix */
+        (gdirty & ANV_CMD_DIRTY_PS) ||
++       BITSET_TEST(ddirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
+ #endif
+        BITSET_TEST(ddirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+        BITSET_TEST(ddirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
+diff -ruN --no-dereference base/mesa/src/intel/vulkan/genX_query.c dev/mesa/src/intel/vulkan/genX_query.c
+--- base/mesa/src/intel/vulkan/genX_query.c	2026-10-11 02:09:06
++++ dev/mesa/src/intel/vulkan/genX_query.c	2026-12-23 05:04:13
+@@ -1137,6 +1137,22 @@
+    }
+ }
+ 
++static bool
++append_query_copy_flush(struct anv_cmd_buffer *cmd_buffer,
++                        struct anv_query_pool *pool,
++                        const char *reason)
++{
++   if (cmd_buffer->state.queries.copy_bits == 0)
++      return false;
++
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
++                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
++                             cmd_buffer->state.queries.copy_bits,
++                             reason);
++   return true;
++}
++
+ void genX(CmdResetQueryPool)(
+     VkCommandBuffer                             commandBuffer,
+     VkQueryPool                                 queryPool,
+@@ -1147,6 +1163,10 @@
+    ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
+    const struct anv_physical_device *pdevice = cmd_buffer->device->physical;
+ 
++   if (append_query_copy_flush(cmd_buffer, pool,
++                               "CmdResetQueryPool* flush query copies"))
++      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
++
+    /* Shader clearing is only possible on render/compute when not in protected
+     * mode.
+     */
+@@ -1459,7 +1479,6 @@
+    return true;
+ }
+ 
+-
+ void genX(CmdBeginQueryIndexedEXT)(
+     VkCommandBuffer                             commandBuffer,
+     VkQueryPool                                 queryPool,
+@@ -2125,8 +2144,6 @@
+     * write any value.
+     */
+    if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
+-      mi_store(b, mi_reg64(MI_PREDICATE_SRC0), mi_mem64(poll_addr));
+-
+       gpu_write_query_on_predicate(cmd_buffer, b, dst_addr, value_index,
+                                    flags & VK_QUERY_RESULT_64_BIT,
+                                    query_result, 1);
+@@ -2191,6 +2208,19 @@
+       genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+    }
+ 
++
++#if GFX_VER >= 20
++   /* On Gfx20+, if we're waiting for the results but there is no CS stall, we
++    * need to fence the MI write emitted by previous vkCmdQuery(Begin|End)*
++    * commands so the results are visible by MI read commands.
++    */
++   if (needed_flushes == 0 && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
++      anv_batch_emit(&cmd_buffer->batch, GENX(MI_MEM_FENCE), fence) {
++         fence.FenceType = FENCE_TYPE_MI_WRITE;
++      }
++   }
++#endif
++
+    struct mi_builder b;
+    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
+    mi_builder_set_mocs(&b, anv_mocs_for_address(
+@@ -2211,6 +2241,9 @@
+          }
+       }
+ 
++      if (flags & VK_QUERY_RESULT_PARTIAL_BIT)
++         mi_store(&b, mi_reg64(MI_PREDICATE_SRC0), mi_mem64(query_addr));
++
+       uint32_t idx = 0;
+       switch (pool->vk.query_type) {
+       case VK_QUERY_TYPE_OCCLUSION:
+@@ -2464,7 +2497,8 @@
+     * HDC/Data cache depending on the generation. Also stall at pixel
+     * scoreboard in case we're doing the copy with a fragment shader.
+     */
+-   cmd_buffer->state.queries.buffer_write_bits |= ANV_QUERY_WRITES_DATA_FLUSH;
++   cmd_buffer->state.queries.copy_bits |=
++      anv_cmd_buffer_shader_query_sync_bits(cmd_buffer);
+ 
+    trace_intel_end_query_copy_shader(&cmd_buffer->trace, query_count);
+ }
+diff -ruN --no-dereference base/mesa/src/vulkan/runtime/vk_graphics_state.c dev/mesa/src/vulkan/runtime/vk_graphics_state.c
+--- base/mesa/src/vulkan/runtime/vk_graphics_state.c	2026-12-23 04:59:49
++++ dev/mesa/src/vulkan/runtime/vk_graphics_state.c	2026-12-23 05:04:15
+@@ -2434,7 +2434,7 @@
+    /* rasterization_order_access is not dynamic state, so propagate it
+     * unconditionally when copying (e.g., secondary command buffer execution).
+     */
+-   dst->rasterization_order_access |= src->rasterization_order_access;
++   dst->rasterization_order_access = src->rasterization_order_access;
+ 
+ #undef IS_SET_IN_SRC
+ #undef MARK_DIRTY
+diff -ruN --no-dereference base/mesa/src/vulkan/runtime/vk_render_pass.c dev/mesa/src/vulkan/runtime/vk_render_pass.c
+--- base/mesa/src/vulkan/runtime/vk_render_pass.c	2026-10-11 02:09:06
++++ dev/mesa/src/vulkan/runtime/vk_render_pass.c	2026-12-23 05:04:14
+@@ -2799,7 +2799,8 @@
+              (att_state->image_view->image->create_flags &
+               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)) {
+             for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++)
+-               att_state->views[v].sample_locations = &att_sl->sampleLocationsInfo;
++               att_state->views[v].sample_locations =
++                  &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
+          }
+       }
+    }

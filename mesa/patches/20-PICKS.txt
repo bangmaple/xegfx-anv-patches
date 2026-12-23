@@ -1,0 +1,63 @@
+1385b441 (main) anv: store availabilty before writing partial results
+a362fb7c (main) anv: fence MI availabilty writes
+e0ef5f76 (main) anv: track the query pool copies for resets
+a1c98aad (main) brw: Fix regions_overlap for accumulators
+af76cbdd (main) brw/mac: Don't try to read an accumulator that cannot be implicitly written
+c5abfc78 (main) brw: Handle multiple accumulators in scheduling
+51f9263f 12bc8b4f brw/acc: Do not reassociate source modifiers across saturation
+bece4498 3075df87 brw/acc: Don't use accumulator for non-contiguous regions
+0ad0a666 96d7a37a brw: CSEL cannot mix type sizes even for immediates
+bbcfc4e6 955686a5 brw: CSEL cannot have immediate src1
+588d66c2 2dddd1b6 brw: Fix 16-bit type handling in constant combining
+46498d66 d05cf0de brw: fix oob source access
+9cb8cb8d e775390f nir/lower_continue_constructs: preserve phi sources when simplifying loop jumps
+cc50c303 69e0bf9e nir/lower_continue_constructs: preserve SSA dominance across nested exits
+2c127d0d 8c65c3a8 brw: Preserve the VGRF result of an accumulator substitution path
+b0281215 880e93b6 nir: fix RANGE handling for load_ubo in lower_mem_access_bit_sizes
+81534608 60e00856 spirv: fix memory semantics for image loads/stores
+01f31b00 dc6dd422 nir/lower_memory_model: don't skip readonly accesses
+552e35d1 30eaefb9 nir/intel: Derive push-data divergence from its offset
+7681e3f4 cbc9b7ab intel/gen: Fix possible corruption of instructions other than standard one/two-source layout during pre-compaction.
+32c80a18 17e0d46b nir: Fix incorrect is_ssa replacement
+7119be05 1de349c3 nir/opt_large_constants: fix constant deduplication edge case
+76e64006 acdc92ac nir/uub: fix imul by constant with overflow
+9ebdc0be f2ccbe6b intel: Exclude helper lanes for optimized divergent atomics
+2a9cfb2a e9fe5b47 intel/compiler: Handle load_barycentric_at_sample in lower_msaa_config
+622619a6 f55dc332 nir: use temporary deref paths for alias invalidation
+10c57c8a e7dedf07 nir/range_analysis: fix 8/16bit ishr uub
+fa892c56 ce207c83 anv: use the actual size for vma allocations
+4bdd0af2 b0bfc282 brw: Fix wrong count used in scheduler hw_liveout allocation
+449ff180 1a19d6db brw: fix missing subregion for indirect register
+bd4c7f3a 1a9bef52 brw: Keep the first rounding mode change in each block
+7b98cbcd 2f052e90 nir/range_analysis: track visited components when walking loop phis
+4b5d19c6 3a8ab87f vulkan: use the cloned initial sample locations in CmdBeginRenderPass2
+145221f0 934c6cd8 brw/cse: Add surface_index to mem_inst_match()
+877dc3f0 e5dd971c nir/memory_model: handle all image intrinsics
+b3a10df9 87d2b388 nir: avoid double-rounding 16-bit ffma constant folding
+e6274bae 447e634c spirv: fix lowering matrix multiply of transposes
+2af70e88 c1a88db9 nir/sweep: pass rubbish to impl to make sure things are swept
+ca377af9 4412a12e nir/algebraic: Fix late optimization of ibfe with two constants
+e4187cc5 cd454f0f nir/algebraic: Use BFM in some BFE optimizations
+abbf4bc8 446fe223 nir/opt_algebraic: fix signed pow pattern
+972b03a3 15e401f9 nir/opt_algebraic: make some scmp pattern nan correct
+fd3e7093 7dc9efbe nir/opt_algebraic: fix 64bit shift optimization
+50f06c31 a48b1128 nir/opt_algebraic: remove incorrect idiv pattern
+a4ea0f1e 9e166fe1 nir/opt_algebraic: remove incorrect ifind_msb pattern
+f9b06d92 93978d69 nir/opt_algebraic: fix nan correctness in fadd distribution
+b0afdd10 6ec425f7 nir/opcodes: fix non 32bit bitfield_insert
+35b0f2e2 39039a51 nir/opcodes: fix ldexp definition
+ff1fab7e c704016f nir/opcodes: fix fpow definition
+b711b39e ca17c88d nir/opt_algebraic: fix non constant shfr pattern
+ce53562d 68d815fa nir/opt_algebraic: fix bfe/bfm d3d cleanup patterns
+fbcf7160 8867770e nir: don't poison float to int conversions just below the minimum
+e7e9f7c3 11312b4d anv: limit dynamic offsets updates to max number of dynamic buffers
+e0e4159c 15f28d15 nir/range_analysis: fix ishr uub of possibly negative sources
+4459f3e2 d361fa5f nir/opt_large_constants: check offset for all component
+67e8f936 1606664f nir: Fix typo in try_fold_txd_to_txl()
+3bfea14d 6ee536b8 nir/algebraic: INTMIN is negative
+1954aa16 6a26bd50 vulkan: fix rasterization order access tracking
+30dd12af 6084c28e nir/opt_shrink_vectors: keep phi components read by if conditions
+b91ef43b d7912f83 nir: Correct 64-bit constant evaluation of i/ubitfield_extract.
+69ff53a2 ca234ccb anv: add missing condition for feedback loop programming update
+b7912be8 a1b95641 anv: fix missing condition for flushing RT writes
+93af09e9 807e901f anv: fix 3DSTATE_PS_EXTRA::PixelShaderHasUAV programming
